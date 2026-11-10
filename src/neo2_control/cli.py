@@ -245,6 +245,8 @@ def build_parser() -> argparse.ArgumentParser:
         help='local yaw-trial stick ceiling in 1..600 (default 200); requires --yaw-trial when changed')
     flight.add_argument('--acquisition-trial',action='store_true',
         help='explicit yaw profile extension: vertical channel <=200, no horizontal motion, 60 s/1.8 m guards; requires --yaw-trial')
+    flight.add_argument('--translation-trial',action='store_true',
+        help='explicit yaw profile extension: horizontal channels <=600 without GPS, no vertical motion, 30 s/1.5 m guards; requires --yaw-trial, excludes --acquisition-trial')
     flight.add_argument('--wlm-identity-file', type=Path, default=Path('private/client-wlm-identity.json'))
     flight.add_argument('--ble-identity-file', type=Path, default=Path('private/client-ble-identity.json'))
     flight.add_argument('--ble-address', default='02:00:00:00:00:01')
@@ -641,7 +643,7 @@ def main(argv: list[str] | None = None) -> int:
                 ble_identity_file=args.ble_identity_file,ble_address=args.ble_address,
                 duration=args.duration,capture_directory=args.capture_directory,camera_preview=True,
                 vertical_trial=args.vertical_trial,yaw_trial=args.yaw_trial,
-                acquisition_trial=args.acquisition_trial,
+                acquisition_trial=args.acquisition_trial,translation_trial=args.translation_trial,
                 yaw_channel_limit=args.yaw_channel_limit,incident_directory=args.incident_directory)
             if args.journal is None:
                 import secrets

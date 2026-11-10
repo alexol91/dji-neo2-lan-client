@@ -14,7 +14,9 @@ from pathlib import Path
 import secrets
 import select
 import shutil
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -34,8 +36,82 @@ CLOSE_SECONDS = 6.5
 FLIGHT_CLOSE_SECONDS = 75
 
 
+RENDEZVOUS_SUFFIX = '.owner.sock'
+
+
 class OwnerUnavailable(RuntimeError):
     pass
+
+
+def rendezvous_path(journal_path):
+    path = Path(journal_path).absolute()
+    return path.with_name(path.name + RENDEZVOUS_SUFFIX)
+
+
+def _unix_address(path, call):
+    """Run a bind/connect through a directory fd: sun_path holds 107 bytes."""
+    directory = os.open(path.parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:return call(f'/proc/self/fd/{directory}/{path.name}')
+    finally:os.close(directory)
+
+
+def _listen(path):
+    """Private rendezvous where a restarted service adopts a retained owner."""
+    try:path.unlink()
+    except FileNotFoundError:pass
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    previous = os.umask(0o177)
+    try:_unix_address(path, listener.bind)
+    except OSError:
+        listener.close()
+        raise
+    finally:os.umask(previous)
+    listener.listen(1)
+    listener.setblocking(False)
+    return listener
+
+
+def _peer_credentials(connection):
+    return struct.unpack('3i', connection.getsockopt(
+        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+
+
+class _AdoptedProcess:
+    """Process handle for an owner started by a previous service instance."""
+    def __init__(self, pid):
+        self.pid = pid
+        self.returncode = None
+        # A pidfd follows this exact process, never a reused pid.
+        self._pidfd = os.pidfd_open(pid)
+
+    def poll(self):
+        if self.returncode is None and select.select([self._pidfd], [], [], 0)[0]:
+            # Not our child: its exit status is unknowable. Cleanup proof
+            # still requires the owner's own final message.
+            self.returncode = 0
+            os.close(self._pidfd)
+        return self.returncode
+
+    def wait(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self.poll() is None:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired('neo2_control.control_owner', timeout)
+            time.sleep(.05)
+        return self.returncode
+
+    def _signal(self, number):
+        if self.poll() is None:
+            signal.pidfd_send_signal(self._pidfd, number)
+
+    def send_signal(self, number):
+        self._signal(number)
+
+    def terminate(self):
+        self._signal(signal.SIGTERM)
+
+    def kill(self):
+        self._signal(signal.SIGKILL)
 
 
 def _encode(value):
@@ -100,6 +176,8 @@ def run_owner(fd: int, journal_path: str | Path, *, flight_config=None, backend_
     stopping = False
     channel_open = True
     retention_recorded = False
+    listener = None
+    rendezvous = rendezvous_path(journal_path)
     try:
         journal = DecisionJournal(journal_path)
         mode='simulate' if flight_config is None else 'flight'
@@ -114,12 +192,14 @@ def run_owner(fd: int, journal_path: str | Path, *, flight_config=None, backend_
             vertical_trial=flight_config.vertical_trial if flight_config is not None else False,
             yaw_trial=flight_config.yaw_trial if flight_config is not None else False,
             acquisition_trial=flight_config.acquisition_trial if flight_config is not None else False,
+            translation_trial=flight_config.translation_trial if flight_config is not None else False,
             incident_store=incident_store)
         epoch = secrets.token_hex(24)
         remote = RemoteTargetRunner(controller,epoch)
         journal.record({'event': 'controller_owner_started', 'owner_pid': os.getpid(),
                         'mode':mode,'live_flight_enabled':mode=='flight',
-                        'vertical_trial':controller.vertical_trial,'yaw_trial':controller.yaw_trial})
+                        'vertical_trial':controller.vertical_trial,'yaw_trial':controller.yaw_trial,
+                        'translation_trial':controller.translation_trial})
         _send(channel, {'kind': 'ready', 'epoch': epoch, 'status': controller.status()})
         last_parent = time.monotonic()
         previous_id = 0
@@ -132,6 +212,15 @@ def run_owner(fd: int, journal_path: str | Path, *, flight_config=None, backend_
                 stopping = True
             remote.tick()
             controller.tick()
+            if (stopping and listener is None and mode=='flight' and controller.flight_started
+                    and backend.connection_status()['worker_alive']):
+                # Without a parent, a possibly airborne link is otherwise
+                # reachable by nobody: let a restarted service adopt it.
+                try:
+                    listener = _listen(rendezvous)
+                    journal.record({'event':'controller_owner_adoptable','owner_pid':os.getpid()})
+                except OSError:
+                    listener = False
             if stopping and controller.state != 'landing':
                 retain=(mode=='flight' and controller.flight_started
                         and backend.connection_status()['worker_alive'])
@@ -143,8 +232,44 @@ def run_owner(fd: int, journal_path: str | Path, *, flight_config=None, backend_
                     journal.record({'event':'flight_owner_retaining_connection',
                         'owner_pid':os.getpid(),'possible_airborne':True})
                     retention_recorded=True
-            ready, _, _ = select.select([channel] if channel_open else [], [], [],
-                remote.wait_seconds(TICK_SECONDS))
+                    if channel_open:
+                        # A stopping parent need not wait for a final that
+                        # retention defers; it may exit and be replaced.
+                        try:_send(channel, {'kind':'retained','status':controller.status()})
+                        except (OSError, ValueError):pass
+            readers = ([channel] if channel_open else []) + ([listener] if listener else [])
+            ready, _, _ = select.select(readers, [], [], remote.wait_seconds(TICK_SECONDS))
+            if listener and listener in ready:
+                try:
+                    connection, _ = listener.accept()
+                except OSError:
+                    connection = None
+                if connection is not None and _peer_credentials(connection)[1] != os.getuid():
+                    connection.close()
+                    connection = None
+                if connection is not None:
+                    if channel_open:channel.close()
+                    channel, channel_open = connection, True
+                    channel.setblocking(False)
+                    epoch = secrets.token_hex(24)
+                    remote.epoch = epoch
+                    previous_id = previous_mutation = previous_remote_mutation = 0
+                    listener.close()
+                    try:rendezvous.unlink()
+                    except FileNotFoundError:pass
+                    listener = None
+                    controller.resume()
+                    stopping, retention_recorded = False, False
+                    last_parent = time.monotonic()
+                    journal.record({'event':'controller_owner_adopted','owner_pid':os.getpid()})
+                    try:
+                        _send(channel, {'kind': 'ready', 'epoch': epoch, 'status': controller.status()})
+                    except (OSError, ValueError):
+                        channel_open = False
+                        channel.close()
+                        controller.stop('controller_ipc_failed')
+                        stopping = True
+                continue
             if not ready:
                 continue
             try:
@@ -242,6 +367,10 @@ def run_owner(fd: int, journal_path: str | Path, *, flight_config=None, backend_
     finally:
         if controller and not controller.stopping:
             controller.stop('controller_ipc_failed')
+        if listener:
+            listener.close()
+            try:rendezvous.unlink()
+            except FileNotFoundError:pass
         if journal:
             journal.close()
         if incident_store is not None:incident_store.close()
@@ -276,6 +405,11 @@ class ProcessControllerRuntime:
         self.last_response = None
         self.last_status = {}
         self.possible_airborne = False
+        self.adopted = False
+        if self.mode is ControllerMode.FLIGHT and self._adopt():
+            self.thread = threading.Thread(target=self._heartbeat, name='neo2-owner-heartbeat', daemon=True)
+            self.thread.start()
+            return
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.channel = parent
         parent.settimeout(REQUEST_SECONDS)
@@ -314,6 +448,46 @@ class ProcessControllerRuntime:
             raise OwnerUnavailable('controller owner startup failed') from error
         self.thread = threading.Thread(target=self._heartbeat, name='neo2-owner-heartbeat', daemon=True)
         self.thread.start()
+
+    def _rendezvous_candidates(self):
+        if getattr(self, 'journal_path', None) is None:
+            return []
+        try:
+            return sorted(self.journal_path.parent.glob('*' + RENDEZVOUS_SUFFIX),
+                          key=lambda path: path.stat().st_mtime, reverse=True)
+        except OSError:
+            return []
+
+    def _adopt(self):
+        """Take over an owner that retained a possibly airborne link."""
+        for path in self._rendezvous_candidates():
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            connection.settimeout(3)
+            try:
+                _unix_address(path, connection.connect)
+                pid, uid, _ = _peer_credentials(connection)
+                if uid != os.getuid():raise ValueError('rendezvous owned by another user')
+                message = _receive(connection)
+                if (set(message) != {'kind', 'epoch', 'status'} or message['kind'] != 'ready'
+                        or not isinstance(message['epoch'], str) or len(message['epoch']) != 48):
+                    raise ValueError('invalid adopted owner handshake')
+                self.channel = connection
+                self.epoch = message['epoch']
+                self._remember(message['status'])
+            except ConnectionRefusedError:
+                # Its owner exited without removing the socket.
+                connection.close()
+                try:path.unlink()
+                except OSError:pass
+                continue
+            except (OSError, EOFError, ValueError, TypeError, OwnerUnavailable):
+                connection.close()
+                continue
+            connection.settimeout(REQUEST_SECONDS)
+            self.process = _AdoptedProcess(pid)
+            self.adopted = True
+            return True
+        return False
 
     def _remember(self, status):
         if (not isinstance(status, dict) or status.get('mode') != self.mode.value
@@ -440,7 +614,8 @@ class ProcessControllerRuntime:
         self._validate_ingress(ingress)
         with self.replacement_lock:
             self._validate_ingress(ingress)
-            if self.mode is not ControllerMode.FLIGHT or self.process.poll() is None:
+            if self.mode is not ControllerMode.FLIGHT or (
+                    self.process.poll() is None and not self._rendezvous_candidates()):
                 raise IntentRejected('previous_flight_owner_still_running')
             self.stopped.set()
             self.thread.join(timeout=REQUEST_SECONDS*2+.2)
@@ -535,7 +710,9 @@ class ProcessControllerRuntime:
                     worker_alive=False if self.process.poll() is not None else None)
         result['controller_owner'] = {
             'epoch':self.epoch,
-            'restart_available':self.mode is ControllerMode.FLIGHT and self.process.poll() is not None,
+            'restart_available':self.mode is ControllerMode.FLIGHT and (
+                self.process.poll() is not None or bool(self._rendezvous_candidates())),
+            'adopted': getattr(self, 'adopted', False),
             'pid': self.process.pid, 'alive': self.process.poll() is None,
             'available': available, 'independent_watchdog': True,
             'scope':'simulation' if self.mode is ControllerMode.SIMULATE else 'flight',
@@ -577,7 +754,16 @@ class ProcessControllerRuntime:
                 self._request('shutdown')
                 if not self.final_received:
                     self.channel.settimeout(max(.01, deadline - time.monotonic()))
-                    self._accept_final(_receive(self.channel), 'shutdown')
+                    reply = _receive(self.channel)
+                    if set(reply) == {'kind', 'status'} and reply['kind'] == 'retained':
+                        # The owner keeps the link and waits for adoption.
+                        self._remember(reply['status'])
+                        self.failure = 'controller_owner_retained'
+                        self.closed = True
+                        self.stopped.set()
+                        self.channel.close()
+                        raise RuntimeError('controller owner retained a possibly airborne link')
+                    self._accept_final(reply, 'shutdown')
             except (OSError, EOFError, ValueError, TypeError, RecursionError, OwnerUnavailable, IntentRejected):
                 self._detach()
         self.closed = True

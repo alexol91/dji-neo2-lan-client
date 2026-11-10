@@ -23,7 +23,7 @@ def ack(request, **changes):
     return replace(packet, **changes)
 
 
-@pytest.mark.parametrize('action', [1, True, 'land', FlightAction.FORCE_LANDING, FlightAction.RETURN_HOME])
+@pytest.mark.parametrize('action', [1, True, 'land', FlightAction.RETURN_HOME])
 def test_only_named_takeoff_and_land_can_enter_channel(rig, action):
     channel, _, _ = rig
     with pytest.raises(ValueError, match='unsupported'):
@@ -236,3 +236,10 @@ def test_control_is_typed_and_has_existing_supervisor_local_limit(rig, channels)
     channel, _, _ = rig
     with pytest.raises(ValueError):
         channel.submit_control(channels, expires_at=.2)
+
+
+def test_force_landing_enters_channel_as_emergency(rig):
+    channel, now, next_sequence = rig
+    channel.submit_action(FlightAction.FORCE_LANDING, expires_at=.2)
+    packet = channel.next_packet(now[0], next_sequence)
+    assert packet.payload == bytes([FlightAction.FORCE_LANDING])

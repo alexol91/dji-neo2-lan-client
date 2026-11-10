@@ -12,3 +12,14 @@ The private binary-analysis toolkit and its tests are omitted: they include
 proprietary instruction excerpts or SDK-log decryption parameters. Retained
 JSON fixtures contain protocol results, synthetic inputs and provenance hashes;
 they are offline comparison data, not a redistributable vendor executable.
+
+## Update 2026-11-10
+
+Synchronized with the source code, examples and tests of development
+revision `0eb6a0a`, using the same exclusions and anonymization. Changes:
+- a bounded horizontal translation profile;
+- real-time keyboard control with graded speed;
+- a live proximity display;
+- a forced-landing command;
+- takeover of a retained flight link by a restarted service;
+- bounded Bluetooth connection retries.

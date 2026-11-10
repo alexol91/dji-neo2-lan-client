@@ -115,3 +115,49 @@ def test_cli_creates_report_and_reports_no_supported_data_without_clobbering(tmp
     assert main(['obstacles-report',str(empty),'-o',str(tmp_path/'absent.html')])==1
     assert 'no_supported_frames' in capsys.readouterr().err
     assert not (tmp_path/'absent.html').exists()
+
+
+def ring(values):
+    return DumlPacket(146,2,7,0,0x24,8,payload(values)).encode()
+
+
+def test_live_receiver_reduces_ring_to_sector_minima_and_keeps_raw_units():
+    from neo2_control.obstacles import ProximityReceiver,PROXIMITY_SECTORS
+    values=[60000]*360;values[0:5]=[900,800,60000,700,950];values[100]=1200
+    receiver=ProximityReceiver();receiver.feed(ring(values),10.)
+    snapshot=receiver.snapshot(10.25)
+    assert snapshot['horizontal_count']==360 and len(snapshot['sectors_min_raw'])==PROXIMITY_SECTORS
+    assert snapshot['sectors_min_raw'][0]==700 and snapshot['sectors_min_raw'][20]==1200
+    # A sector of only 60000 has no measurement: it is not free space.
+    assert snapshot['sectors_min_raw'][1] is None
+    assert (snapshot['up_raw'],snapshot['down_raw'],snapshot['age_seconds'])==(2280,51,.25)
+    assert 'not asserted' in snapshot['units']
+
+
+def test_live_receiver_reassembles_split_frames_and_ignores_other_commands():
+    from neo2_control.obstacles import ProximityReceiver
+    receiver=ProximityReceiver();frame=ring([1000]*360)
+    receiver.feed(DumlPacket(3,2,1,0,3,0x43,bytes(85)).encode(),1.)
+    assert receiver.snapshot(1.) is None
+    receiver.feed(frame[:300],2.);assert receiver.snapshot(2.) is None
+    receiver.feed(frame[300:],2.1)
+    assert receiver.accepted==1 and receiver.snapshot(2.1)['sectors_min_raw']==[1000]*72
+
+
+def test_live_receiver_counts_invalid_rings_without_replacing_last_measurement():
+    from neo2_control.obstacles import ProximityReceiver
+    receiver=ProximityReceiver();receiver.feed(ring([500]*360),1.)
+    receiver.feed(DumlPacket(146,2,8,0,0x24,8,payload((1,2),count=3)).encode(),2.)
+    assert receiver.rejected==1 and receiver.snapshot(2.)['sectors_min_raw'][0]==500
+
+
+def test_flight_channel_exposes_proximity_with_current_age_until_revoked():
+    from neo2_control.flight_channel import FlightChannel
+    from neo2_control.obstacles import ProximityReceiver
+    now=[5.];channel=FlightChannel(clock=lambda:now[0])
+    receiver=ProximityReceiver();receiver.feed(ring([800]*360),5.)
+    channel.publish_proximity(receiver.snapshot(5.))
+    assert channel.proximity(5.5)['age_seconds']==.5
+    channel.proximity(5.5)['sectors_min_raw'][0]=1
+    assert channel.proximity(5.5)['sectors_min_raw'][0]==800
+    channel.revoke();assert channel.proximity(6.) is None

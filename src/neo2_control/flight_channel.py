@@ -15,7 +15,7 @@ import time
 from .duml import DumlPacket
 from .flight import (FlightAction, flight_action, parse_action_response, virtual_joystick,
                      DEFAULT_YAW_CHANNEL_LIMIT, validate_yaw_channel_limit,
-                     ACQUISITION_ALTITUDE_LIMIT, trial_channels_allowed)
+                     ACQUISITION_ALTITUDE_LIMIT, trial_channels_allowed, validate_trial_extensions)
 from .flight_observation import FlightObserver, FlightRoute
 
 
@@ -25,16 +25,17 @@ class FlightChannel:
     ACKNOWLEDGEMENT_SECONDS = 1
 
     def __init__(self, *, clock=time.monotonic, vertical_trial=False, yaw_trial=False,
-                 yaw_channel_limit=DEFAULT_YAW_CHANNEL_LIMIT, acquisition_trial=False):
+                 yaw_channel_limit=DEFAULT_YAW_CHANNEL_LIMIT, acquisition_trial=False, translation_trial=False):
         if type(vertical_trial) is not bool:raise ValueError('vertical_trial_must_be_boolean')
         if type(yaw_trial) is not bool:raise ValueError('yaw_trial_must_be_boolean')
         if vertical_trial and yaw_trial:raise ValueError('flight_trial_profiles_are_exclusive')
-        if type(acquisition_trial) is not bool or acquisition_trial and not yaw_trial:
-            raise ValueError('acquisition_trial_requires_yaw_profile')
+        validate_trial_extensions(yaw_trial=yaw_trial,acquisition_trial=acquisition_trial,
+            translation_trial=translation_trial)
         self.clock = clock
         self._vertical_trial = vertical_trial
         self._yaw_trial = yaw_trial
         self._acquisition_trial = acquisition_trial
+        self._translation_trial = translation_trial
         self._yaw_channel_limit = validate_yaw_channel_limit(yaw_channel_limit,yaw_trial=yaw_trial)
         self._yaw_limits = {'minimum_battery_percent':20.,'maximum_altitude_m':self.trial_altitude_limit,
                             'maximum_channel':self._yaw_channel_limit}
@@ -52,6 +53,25 @@ class FlightChannel:
         self._aircraft_identity = object()
         self._aircraft_guards = {}
         self._retained_aircraft = None
+        self._proximity = None
+        self._last_airborne = False
+
+    def possibly_airborne(self):
+        """Last known FC activity; stale or missing data never clears it."""
+        with self.lock:
+            return self._last_airborne
+
+    def publish_proximity(self, snapshot):
+        """Store the latest display-only proximity ring of this generation."""
+        with self.lock:
+            self._proximity = None if snapshot is None else deepcopy(snapshot)
+
+    def proximity(self, now):
+        with self.lock:
+            if self._proximity is None or self.revoked:return None
+            value = deepcopy(self._proximity)
+        value['age_seconds'] = max(0., now - value['received_at'])
+        return value
 
     def aircraft_context(self, now, *, retained=False):
         """Stable aircraft identity and an opaque current owner generation."""
@@ -87,6 +107,14 @@ class FlightChannel:
     @property
     def acquisition_trial(self):
         return self._acquisition_trial
+
+    @property
+    def translation_trial(self):
+        return self._translation_trial
+
+    def trial_channels_allowed(self, channels):
+        return trial_channels_allowed(channels,acquisition_trial=self.acquisition_trial,
+            translation_trial=self.translation_trial)
 
     @property
     def trial_altitude_limit(self):
@@ -125,6 +153,9 @@ class FlightChannel:
                             'peer_hash':route.peer_hash,'key':(self._aircraft_identity,route.generation)}
                     self.observer.update(route,telemetry,battery,wifi_control,evaluated_at,
                                          landing_confirmation=landing_confirmation)
+                    sample = self.observer.sample
+                    if sample is not None and type(sample.flying) is bool and type(sample.motors_on) is bool:
+                        self._last_airborne = sample.flying or sample.motors_on
 
     def observation(self):
         with self.lock:
@@ -260,7 +291,7 @@ class FlightChannel:
             if not fresh:
                 for item in (self.action,self.control):
                     if (item is not None and item['state'] in ('queued','scheduled')
-                            and item.get('action')!='land' and 'parent_land_id' not in item
+                            and item.get('action') not in ('land','force_landing') and 'parent_land_id' not in item
                             and not (item.get('action') == 'confirm_landing'
                                      and self._confirmation_guard(item,now))):
                         self._finish(item,'cancelled',reason='control_evidence_stale')
@@ -281,7 +312,8 @@ class FlightChannel:
                       yaw_limits=None,
                       aircraft_key=None):
         if not isinstance(action, FlightAction) or action not in (
-                FlightAction.TAKEOFF, FlightAction.LAND, FlightAction.CONFIRM_LANDING):
+                FlightAction.TAKEOFF, FlightAction.LAND, FlightAction.FORCE_LANDING,
+                FlightAction.CONFIRM_LANDING):
             raise ValueError('unsupported_flight_channel_action')
         with self.lock:
             if aircraft_key is not None and aircraft_key != self.aircraft_context(
@@ -327,10 +359,10 @@ class FlightChannel:
             if yaw_bounds is not None:
                 item['yaw_limits']=yaw_bounds
             if self.action is not None:
-                if action is not FlightAction.LAND:
+                if action not in (FlightAction.LAND,FlightAction.FORCE_LANDING):
                     raise RuntimeError('flight_action_pending')
                 self._finish(self.action, 'superseded', reason='landing_requested')
-            if action in (FlightAction.LAND,FlightAction.CONFIRM_LANDING) and self.control is not None:
+            if action in (FlightAction.LAND,FlightAction.FORCE_LANDING,FlightAction.CONFIRM_LANDING) and self.control is not None:
                 self._finish(self.control, 'superseded', reason='landing_requested')
             self.action = item
             if yaw_bounds is not None:self._yaw_limits=dict(yaw_bounds)
@@ -347,7 +379,7 @@ class FlightChannel:
             raise ValueError('exactly four normalized channels are required')
         channels = tuple(channels)
         virtual_joystick(channels, 0)
-        if self.yaw_trial and (not trial_channels_allowed(channels,acquisition_trial=self.acquisition_trial) or abs(channels[3]) > min(
+        if self.yaw_trial and (not self.trial_channels_allowed(channels) or abs(channels[3]) > min(
                 self.yaw_channel_limit,self._yaw_limits['maximum_channel'])):
             raise ValueError('yaw_trial_requires_yaw_only')
         if not self.yaw_trial and any(abs(value) > 250 for value in channels):
@@ -356,7 +388,7 @@ class FlightChannel:
             if not self.control_fresh:raise RuntimeError('flight_route_not_ready')
             item = self._intent('control', expires_at, channels=list(channels))
             if self.yaw_trial:item['yaw_limits']=dict(self._yaw_limits)
-            if self.action is not None and self.action['action'] in ('land','confirm_landing'):
+            if self.action is not None and self.action['action'] in ('land','force_landing','confirm_landing'):
                 raise RuntimeError('landing_in_progress')
             aircraft_key = self.aircraft_context(self.clock())['key'] if self.yaw_trial else None
             if self.control is not None:
@@ -431,7 +463,7 @@ class FlightChannel:
                         now,retained=(item.get('action') != 'takeoff' and not (
                             self.yaw_trial and item['kind']=='control' and 'parent_land_id' not in item)))['key']
                 except ValueError:allowed = False
-            emergency = item.get('action') == 'land' or 'parent_land_id' in item
+            emergency = item.get('action') in ('land','force_landing') or 'parent_land_id' in item
             confirmation = item.get('action') == 'confirm_landing'
             if confirmation:
                 allowed = allowed and self._confirmation_guard(item,now)
@@ -450,7 +482,7 @@ class FlightChannel:
                         and (item.get('action') == 'takeoff' or (
                         isinstance(channels,list) and len(channels)==4
                         and all(type(v) is int for v in channels)
-                        and trial_channels_allowed(channels,acquisition_trial=self.acquisition_trial)
+                        and self.trial_channels_allowed(channels)
                         and abs(channels[3]) <= bounds['maximum_channel']))
                         and self.observer.permits_yaw_trial(now,
                             airborne=item.get('action') != 'takeoff',
@@ -542,6 +574,7 @@ class FlightChannel:
                     'vertical_trial':self.vertical_trial,
                     'yaw_trial':self.yaw_trial,
                     'acquisition_trial':self.acquisition_trial,
+                    'translation_trial':self.translation_trial,
                     'ordinary_control_ready':not (self.vertical_trial or self.yaw_trial) and self._available(now) and self.control_fresh,
                     'transport': deepcopy(self.bound_transport), 'loopback_only': self.loopback_only,
                     'observations':{'enabled':False} if self.observer is None else

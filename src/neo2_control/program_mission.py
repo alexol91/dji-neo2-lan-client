@@ -12,7 +12,7 @@ import threading
 import time
 
 from .motion_program import MotionProgram
-from .flight import MAX_YAW_CHANNEL_LIMIT
+from .flight import MAX_YAW_CHANNEL_LIMIT, trial_channels_allowed
 from .operator_client import OperatorError
 from .delivery_time import delivery, finite, land_since, motion_stamp, server_now
 
@@ -53,7 +53,8 @@ def run_program_mission(client,program,*,operator_confirmed_grounded=False,event
         raise ValueError('program_mission_exceeds_flight_limits')
     for step in parsed.steps:
         if any(abs(v)>maximum_channel for v in step.channels):raise ValueError('motion_channels_invalid')
-        if initial.get('yaw_trial') is True and any(step.channels[:3]):
+        if initial.get('yaw_trial') is True and not trial_channels_allowed(step.channels,
+                translation_trial=initial.get('translation_trial') is True):
             raise ValueError('yaw_trial_requires_yaw_only')
     client.pin_connection(initial)
     identity=(initial.get('controller_owner',{}).get('epoch'),initial.get('connection',{}).get('generation'))

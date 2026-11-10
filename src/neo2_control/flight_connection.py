@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import subprocess
 import threading
 import time
 
@@ -21,8 +22,8 @@ from .control_transport import FlightChannelBackend
 from .controller import IntentRejected
 from .device_lease import DeviceLease
 from .flight_channel import FlightChannel
-from .flight import DEFAULT_YAW_CHANNEL_LIMIT, validate_yaw_channel_limit
-from .session import run_session
+from .flight import DEFAULT_YAW_CHANNEL_LIMIT, validate_trial_extensions, validate_yaw_channel_limit
+from .session import AIRBORNE_EXTENSION_SECONDS, run_session
 from .wifi_link import _require_idle_wifi_interface,WifiLinkCancelled
 
 
@@ -40,14 +41,17 @@ class FlightConfig:
     yaw_trial: bool = False
     yaw_channel_limit: int = DEFAULT_YAW_CHANNEL_LIMIT
     acquisition_trial: bool = False
+    translation_trial: bool = False
 
     def __post_init__(self):
         if not isinstance(self.interface,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}',self.interface):
             raise ValueError('invalid_flight_interface')
         if not isinstance(self.ble_address,str) or not re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}',self.ble_address):
             raise ValueError('invalid_flight_ble_address')
-        if type(self.duration) not in (int,float) or not math.isfinite(self.duration) or not 0<self.duration<=600:
-            raise ValueError('flight_duration_must_be_in_0_600')
+        # Up to the session runner's 24 h ceiling: in practice the operator
+        # closes the link; it never times out under a flight.
+        if type(self.duration) not in (int,float) or not math.isfinite(self.duration) or not 0<self.duration<=86400:
+            raise ValueError('flight_duration_must_be_in_0_86400')
         if not all(isinstance(p,(str,Path)) and str(p) for p in
                    (self.wlm_identity_file,self.ble_identity_file,self.capture_directory,self.incident_directory)):
             raise ValueError('flight_local_paths_required')
@@ -57,8 +61,8 @@ class FlightConfig:
         if type(self.vertical_trial) is not bool:raise ValueError('vertical_trial_must_be_boolean')
         if type(self.yaw_trial) is not bool:raise ValueError('yaw_trial_must_be_boolean')
         if self.vertical_trial and self.yaw_trial:raise ValueError('flight_trial_profiles_are_exclusive')
-        if type(self.acquisition_trial) is not bool or self.acquisition_trial and not self.yaw_trial:
-            raise ValueError('acquisition_trial_requires_yaw_profile')
+        validate_trial_extensions(yaw_trial=self.yaw_trial,acquisition_trial=self.acquisition_trial,
+            translation_trial=self.translation_trial)
         validate_yaw_channel_limit(self.yaw_channel_limit,yaw_trial=self.yaw_trial)
 
     def as_dict(self):
@@ -67,9 +71,22 @@ class FlightConfig:
                 for key,value in asdict(self).items()}
 
 
+BLE_ATTEMPT_SECONDS=15
+BLE_ATTEMPTS=4
+
+
+def _release_ble_link(address):
+    """Drop a link BlueZ still holds for a vanished process; the aircraft
+    accepts one central and never advertised while that link stayed up."""
+    try:subprocess.run(['bluetoothctl','disconnect',address],stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5,check=False)
+    except (OSError,subprocess.TimeoutExpired):pass
+
+
 class FlightConnection:
     def __init__(self,config,channel,*,session_runner=None,ble_runner=None,wifi_factory=None,
-                 route_guard=None,lease_factory=DeviceLease,clock=time.monotonic):
+                 route_guard=None,lease_factory=DeviceLease,clock=time.monotonic,
+                 ble_release=_release_ble_link):
         if not isinstance(config,FlightConfig) or not isinstance(channel,FlightChannel) or channel.observer is None:
             raise ValueError('flight_connection_requires_config_and_owned_observations')
         self.config,self.channel,self.clock=config,channel,clock
@@ -78,6 +95,7 @@ class FlightConnection:
         self.wifi_factory=wifi_factory
         self.route_guard=route_guard or _require_idle_wifi_interface
         self.lease_factory=lease_factory
+        self.ble_release=ble_release
         self.lock=threading.RLock()
         self.stop_event=threading.Event()
         self.thread=None
@@ -197,13 +215,21 @@ class FlightConnection:
                 metadata=link.snapshot()
                 with self.lock:self.cleanup['wifi']=metadata.get('cleanup_verified') is True
                 self._save('wifi-result.json',metadata)
-        with self.lock:self.cleanup['ble']=None;self.phase='ble_connecting'
-        result=await self.ble_runner(address=self.config.ble_address,
-            identity_file=self.config.ble_identity_file,wlm_identity_file=self.config.wlm_identity_file,
-            credentials_path=self.paths['credentials'],capture_path=self.paths['ble'],timeout=45,
-            stop_event=self.stop_event,while_connected=connected,hold_timeout=self.config.duration+60,
-            event_sink=self._ble_event)
-        self._save('ble-result.json',result.as_dict())
+        for attempt in range(BLE_ATTEMPTS):
+            # A link-less connect stage can be retried: nothing was exchanged.
+            capture=(self.paths['ble'] if attempt==0
+                     else self.paths['ble'].with_name(f'ble-{attempt+1}.jsonl'))
+            with self.lock:self.cleanup['ble']=None;self.phase='ble_connecting'
+            result=await self.ble_runner(address=self.config.ble_address,
+                identity_file=self.config.ble_identity_file,wlm_identity_file=self.config.wlm_identity_file,
+                credentials_path=self.paths['credentials'],capture_path=capture,timeout=BLE_ATTEMPT_SECONDS,
+                stop_event=self.stop_event,while_connected=connected,hold_timeout=min(86520,self.config.duration+60+AIRBORNE_EXTENSION_SECONDS),
+                event_sink=self._ble_event)
+            self._save('ble-result.json' if attempt==0 else f'ble-result-{attempt+1}.json',result.as_dict())
+            if (result.state!='failed' or result.stage!='connect' or self.stop_event.is_set()
+                    or result.connection_cleanup_verified is not True or attempt==BLE_ATTEMPTS-1):
+                break
+            await asyncio.to_thread(self.ble_release,self.config.ble_address)
         with self.lock:
             self.cleanup['ble']=result.connection_cleanup_verified is True
             if result.state=='failed' and self.error is None:self.error=result.reason
@@ -262,7 +288,8 @@ class FlightConnection:
                 'worker_alive':alive,'cleanup':dict(self.cleanup),
                 'cleanup_verified':not alive and all(value is True for value in self.cleanup.values()),
                 'transport_snapshot':latest,'camera':camera,'video':video,
-                'control_setup':dict(self.control_setup)}
+                'control_setup':dict(self.control_setup),
+                'proximity':self.channel.proximity(self.clock())}
 
     def camera_command(self,action,parameters, *, ingress=None):
         if self.camera is None:raise ValueError('flight_camera_not_configured')
@@ -290,6 +317,7 @@ class OwnedFlightBackend(FlightChannelBackend):
         if self.config.yaw_trial:
             options.update(yaw_trial=True,yaw_channel_limit=self.config.yaw_channel_limit)
         if self.config.acquisition_trial:options['acquisition_trial']=True
+        if self.config.translation_trial:options['translation_trial']=True
         super().__init__(self.channel_factory(clock=self.clock,**options),synthetic=False)
         self.connection=self.connection_factory(self.config,self.channel,clock=self.clock,**self.connection_options)
 

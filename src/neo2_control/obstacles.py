@@ -14,6 +14,7 @@ import stat
 import struct
 
 from .duml import find_packets
+from .duml_stream import DumlStreamDecoder
 from .transport import describe_transport
 from .wlm_discovery import unpack_forwarded
 
@@ -34,6 +35,56 @@ def decode_birdview(payload: bytes) -> BirdviewDistances:
         raise ValueError('birdview_count_or_length_invalid')
     return BirdviewDistances(payload[:2].hex(),up,down,
         struct.unpack_from('<'+'H'*count,payload,8))
+
+
+PROXIMITY_SECTORS = 72
+PROXIMITY_NO_DATA = 60000
+
+
+class ProximityReceiver:
+    """Latest live 24/08 birdview for display only; never flight authority.
+
+    Values stay raw SDK integers. The horizontal ring is reduced to the
+    minimum of each sector, ignoring 60000; a sector without values is None,
+    which is not evidence of free space.
+    """
+
+    def __init__(self):
+        self.decoder = DumlStreamDecoder()
+        self.latest = None
+        self.accepted = self.rejected = 0
+
+    def feed(self, data: bytes, now: float):
+        if len(data) > 1024 * 1024:
+            raise ValueError('proximity input block exceeds bounded size')
+        for offset in range(0, len(data), 1024):
+            for packet, _ in self.decoder.feed(data[offset:offset + 1024]):
+                if (packet.cmd_set, packet.cmd_id) == (0x51, 1):
+                    try:packet = unpack_forwarded(packet.payload).packet
+                    except ValueError:continue
+                if (packet.cmd_set, packet.cmd_id) != (0x24, 8):continue
+                try:decoded = decode_birdview(packet.payload)
+                except ValueError:
+                    self.rejected += 1
+                    continue
+                self.accepted += 1
+                self.latest = now, decoded
+
+    def snapshot(self, now: float):
+        if self.latest is None:return None
+        received_at, decoded = self.latest
+        values = decoded.horizontal_raw
+        sectors = []
+        for sector in range(PROXIMITY_SECTORS):
+            chunk = [v for v in values[sector*len(values)//PROXIMITY_SECTORS:
+                                       (sector+1)*len(values)//PROXIMITY_SECTORS] if v != PROXIMITY_NO_DATA]
+            sectors.append(min(chunk) if chunk else None)
+        special = lambda v: None if v == PROXIMITY_NO_DATA else v
+        return {'received_at': received_at, 'age_seconds': max(0., now - received_at),
+            'up_raw': special(decoded.up_raw), 'down_raw': special(decoded.down_raw),
+            'horizontal_count': len(values), 'sectors_min_raw': sectors,
+            'units': 'raw SDK integers; metric scale not asserted',
+            'angles': 'sector i spans DJI app display angles 360*k/(n-1)-90 for its values; not calibrated'}
 
 
 def read_birdview_capture(path,*,maximum_frames=5000):

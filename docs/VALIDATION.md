@@ -11,6 +11,10 @@ hardware verification badge.
 | Yaw, 18 October | Final successful attempt measured 360.8° followed by LAND and normal descent confirmation | FC telemetry angle, without independent optical angle calibration; earlier attempts failed |
 | Two-height acquisition, 19 October | Two turns measured 360.4° and 360.8° around FC height levels of 1 m and 1.50 m; landed and stopped propellers confirmed | Experimental vertical/yaw profile; no general horizontal flight validation |
 | Proximity analysis | Recorded `24/08` messages contain 360 horizontal values and two up/down values | Physical units and sentinel meanings remain unresolved |
+| Horizontal translation, 10 November | Indoor, without GPS: amplitudes 150 and 250 produced no visible motion and 400 about 1–2 cm. At 600 for 0.8 s, the operator observed forward about 8 cm, backward several cm, right a few cm and left 5–10 cm; FC velocity telemetry moved in the commanded direction | Operator estimates, not measured distances; one short step per direction |
+| Live proximity, 10 November | `24/08` messages are received only while flying and are shown live around the aircraft | Raw units; orientation and scale not calibrated |
+| Link loss in flight, 10 November | The session ended during a flight; a new service connection reached the aircraft, LAND was acknowledged and landing was confirmed | One occurrence, recovered by restarting the service |
+| Refused landing, 10 November | Two acknowledged LAND requests put the aircraft into auto-landing mode, but it hovered and rose from 1.2 to 1.6 m. A service restart to add FORCE_LANDING (`0x1F`) lost the link: the old process held it and a new Bluetooth connection timed out. The aircraft later landed through its low-battery protection | FORCE_LANDING is implemented but untested in flight. Takeover of a retained link after a restart and Bluetooth retries are tested only in simulation |
 
 A flight on 17 October ended through the aircraft's low-battery protection
 after an acknowledged LAND did not produce the expected landing. Later

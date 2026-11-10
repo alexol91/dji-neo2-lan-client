@@ -36,3 +36,11 @@ The independent 3D snapshot has its own complete Python result:
 **334 passed, 4 skipped**, plus **5 JavaScript tests passed**. Optional native
 GPU runtimes and physical calibration are not qualified by publication checks.
 No device connection or aircraft operation was performed for this release.
+
+## Update validation — 2026-11-10
+
+543 targeted tests pass against this repository's `src/` with Python 3. They
+cover the owner, controller, flight channel, connection, web page, programs,
+sessions, proximity and translation profile. The full suite was not
+qualified. During publication, no aircraft was operated, and the files were
+scanned for private device addresses and domains.

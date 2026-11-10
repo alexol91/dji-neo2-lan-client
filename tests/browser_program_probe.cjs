@@ -34,7 +34,7 @@ let socket;
   await command('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1550, deviceScaleFactor: 1, mobile: false });
   await command('Emulation.setFocusEmulationEnabled', { enabled: true });
   await command('Page.navigate', { url });
-  await until('document.getElementById("ground") && !document.getElementById("ground").disabled');
+  await until('document.getElementById("hold-takeoff") && !document.getElementById("hold-takeoff").disabled');
   const program = { version: 1, finish: 'land', steps: [
     { kind: 'translate', seconds: .3, right: 50, forward: 0, up: 0 },
     { kind: 'rotate', degrees: 90, channel: 150, timeout_seconds: 3 },
@@ -42,14 +42,9 @@ let socket;
   ] };
   await evaluate(`document.getElementById('program-json').value=${JSON.stringify(JSON.stringify(program, null, 2))};document.getElementById('program-json').dispatchEvent(new Event('input'))`);
   assert(await evaluate('document.getElementById("program-start").disabled'));
-  await evaluate('document.getElementById("ground").onclick()');
-  await until('!document.getElementById("arm").disabled');
-  await evaluate('document.getElementById("arm").onclick()');
-  await command('Input.dispatchKeyEvent', { type: 'keyDown', code: 'Space', key: ' ', windowsVirtualKeyCode: 32 });
-  await until('!document.getElementById("takeoff").disabled');
-  await evaluate('document.getElementById("takeoff").onclick()');
-  await until('!document.getElementById("confirm-takeoff").disabled');
-  await evaluate('document.getElementById("confirm-takeoff").onclick()');
+  // One click starts the 5 s countdown; the page then sends the ground
+  // statement, authorisation and takeoff itself.
+  await evaluate('document.getElementById("hold-takeoff").onclick()');
   await until('!document.getElementById("program-start").disabled');
   await evaluate('document.getElementById("program-start").onclick()');
   await until('document.getElementById("program-state").innerText.includes("Mouvements terminés")');

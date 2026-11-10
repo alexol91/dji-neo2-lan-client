@@ -27,6 +27,7 @@ from .telemetry import TelemetryReceiver
 from .wifi_status import WifiControlReceiver
 from .battery import BatteryReceiver
 from .landing_confirmation import LandingConfirmationReceiver
+from .obstacles import ProximityReceiver
 from .identity import WlmIdentity, load_or_create_identity
 from .wlm_bootstrap import WlmWifiBootstrap
 from .wlm_discovery import WlmDiscovery
@@ -177,6 +178,7 @@ class SwudpSession:
         self.battery = BatteryReceiver(maximum_age=(flight_channel.observer.BATTERY_MAXIMUM_AGE
             if flight_channel is not None and flight_channel.observer is not None else 1.))
         self.landing_confirmation = LandingConfirmationReceiver()
+        self.proximity = ProximityReceiver()
         self.state = "new"
         self.reason: str | None = None
         self.started_at: float | None = None
@@ -390,6 +392,15 @@ class SwudpSession:
             if self.landing_confirmation.accepted != before:
                 self._event(now, 'landing_confirmation_updated',
                             landing_confirmation=self.landing_confirmation.snapshot(now))
+            before = self.proximity.accepted
+            try:
+                self.proximity.feed(payload, now)
+            except ValueError:
+                self._event(now, 'proximity_decode_rejected')
+            # Display-only latest ring; frames are kept in the capture, not
+            # repeated as session events.
+            if self.proximity.accepted != before and self.flight_channel is not None:
+                self.flight_channel.publish_proximity(self.proximity.snapshot(now))
             self._project_flight(now)
         if channel == 2 and self._decoded_video_accepting:
             try:
@@ -759,6 +770,20 @@ class SessionResult:
         return asdict(self)
 
 
+AIRBORNE_EXTENSION_SECONDS = 1800.
+
+
+def session_deadline_passed(now, deadline, flight_channel, extension=AIRBORNE_EXTENSION_SECONDS):
+    """A nominal duration never closes a link to a possibly airborne aircraft.
+
+    The extension is bounded beyond any battery endurance; afterwards the
+    session ends as before and the owner's failsafes apply.
+    """
+    if now < deadline:return False
+    return not (flight_channel is not None and now < deadline + extension
+                and flight_channel.possibly_airborne())
+
+
 def run_session(
     *,
     capture_path: str | Path,
@@ -874,6 +899,15 @@ def run_session(
     costs = OwnerCosts()
     receipt_observer = None
     deadline = started + duration
+    extension_recorded = False
+
+    def deadline_passed(now):
+        nonlocal extension_recorded
+        passed = session_deadline_passed(now, deadline, flight_channel)
+        if not passed and now >= deadline and not extension_recorded:
+            extension_recorded = True
+            client._event(now, 'duration_extended_airborne', extension_limit_seconds=AIRBORNE_EXTENSION_SECONDS)
+        return passed
     peer = f"{host}:{port}"
     with ExitStack() as stack:
         recorder=stack.enter_context(CaptureRecorder(path,decode_annotations=False,persistent=True))
@@ -1051,7 +1085,7 @@ def run_session(
                     socket_connected=True
                     send(client.start(time.monotonic()))
                 publish(force=True)
-                while not client.terminal and time.monotonic() < deadline:
+                while not client.terminal and not deadline_passed(time.monotonic()):
                     if stop_event is not None and stop_event.is_set():
                         client.close(time.monotonic(), 'requested')
                         break
@@ -1064,10 +1098,12 @@ def run_session(
                         publish()
                     if client.terminal:
                         break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                    now = time.monotonic()
+                    if deadline_passed(now):
                         break
-                    sock.settimeout(min(0.025, remaining))
+                    # While extended for an airborne aircraft the nominal
+                    # deadline is in the past; keep the normal receive cadence.
+                    sock.settimeout(min(0.025, max(deadline - now, 0.025)))
                     try:
                         raw, received_ns, received_wall_ns, receipt = receipt_observer.receive()
                     except socket.timeout:

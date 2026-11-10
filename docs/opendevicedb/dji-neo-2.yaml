@@ -6,10 +6,12 @@ category: drone
 status: partial-protocol
 summary: >-
   Experimental MIT-licensed Linux/Python client for local BLE setup,
-  SWUDP/DUML communication, video reception and selected telemetry on stock
-  firmware. Development reports describe a short takeoff/landing cycle and
-  yaw rotations. Full flight control, link-loss behavior and physical
-  calibration remain incomplete; original hardware captures are private.
+  SWUDP/DUML communication, video reception, selected telemetry, live
+  proximity values and bounded virtual-stick control on stock firmware.
+  Development reports describe takeoff/landing, yaw rotations and short
+  indoor horizontal translations. Full flight control, failsafe behavior
+  and physical calibration remain incomplete; original hardware captures
+  are private.
 interfaces:
   - name: BLE setup over GATT/DUML
     transport: ble
@@ -22,7 +24,7 @@ interfaces:
     status: partial
     confidence: medium
     spec: https://github.com/smichea/dji-neo2-lan-client/blob/main/docs/PROTOCOL.md
-    notes: Video reception and selected telemetry/control implemented; complete flight control remains unvalidated.
+    notes: Video reception, selected telemetry, proximity values and bounded virtual-stick/landing control implemented; complete flight control remains unvalidated.
 projects:
   - name: DJI Neo 2 LAN client
     url: https://github.com/smichea/dji-neo2-lan-client
@@ -39,4 +41,4 @@ provenance:
     - https://github.com/smichea/dji-neo2-lan-client/blob/main/docs/VALIDATION.md
   ai_assisted: true
   tools: [Codex]
-updated: '2026-11-04'
+updated: '2026-11-10'

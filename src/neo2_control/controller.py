@@ -138,13 +138,13 @@ class ControlSupervisor:
     """Serialized intents, observations and watchdog decisions on a local clock."""
 
     AIR_STATES = frozenset(('taking_off', 'flying', 'landing'))
-    LANDING_ACTIONS = (FlightAction.LAND, FlightAction.CONFIRM_LANDING)
+    LANDING_ACTIONS = (FlightAction.LAND, FlightAction.FORCE_LANDING, FlightAction.CONFIRM_LANDING)
     FIELDS = {
         'open': set(), 'reconnect':set(), 'close': set(), 'reset': set(), 'disarm': {'lease'},
         'prepare': {'operation', 'lease'}, 'arm': {'confirmation_token'},
         'confirm_ground': {'confirmation_token'},
         'confirm_landing': {'confirmation_token'},
-        'takeoff': {'confirmation_token', 'lease'}, 'land': set(),
+        'takeoff': {'confirmation_token', 'lease'}, 'land': set(), 'force_land': set(),
         'keepalive': {'lease'},
         'control': {'lease', 'sequence', 'expires_at', 'channels'},
     }
@@ -152,13 +152,14 @@ class ControlSupervisor:
     def __init__(self, journal: DecisionJournal, *, mode=ControllerMode.OBSERVE,
                  backend: ControlBackend | None = None, limits: ControlLimits | None = None,
                  clock=time.monotonic, vertical_trial=False, yaw_trial=False, incident_store=None,
-                 acquisition_trial=False):
+                 acquisition_trial=False, translation_trial=False):
         if type(vertical_trial) is not bool:
             raise ValueError('vertical_trial_must_be_boolean')
         if type(yaw_trial) is not bool:raise ValueError('yaw_trial_must_be_boolean')
         if vertical_trial and yaw_trial:raise ValueError('flight_trial_profiles_are_exclusive')
-        if type(acquisition_trial) is not bool or acquisition_trial and not yaw_trial:
-            raise ValueError('acquisition_trial_requires_yaw_profile')
+        from .flight import validate_trial_extensions
+        validate_trial_extensions(yaw_trial=yaw_trial,acquisition_trial=acquisition_trial,
+            translation_trial=translation_trial)
         self.mode = ControllerMode(mode)
         from .control_transport import FlightChannelBackend
         self.semantic_backend = isinstance(backend, FlightChannelBackend)
@@ -179,6 +180,8 @@ class ControlSupervisor:
             raise ValueError('yaw_trial_channel_profile_mismatch')
         if self.semantic_backend and getattr(backend.channel,'acquisition_trial',False) is not acquisition_trial:
             raise ValueError('acquisition_trial_channel_profile_mismatch')
+        if self.semantic_backend and getattr(backend.channel,'translation_trial',False) is not translation_trial:
+            raise ValueError('translation_trial_channel_profile_mismatch')
         self.backend, self.journal, self.clock = backend, journal, clock
         if incident_store is not None and not self.semantic_backend:
             raise ValueError('flight_incident_requires_owned_observations')
@@ -190,6 +193,7 @@ class ControlSupervisor:
         self.vertical_trial = vertical_trial
         self.yaw_trial = yaw_trial
         self.acquisition_trial = acquisition_trial
+        self.translation_trial = translation_trial
         self.limits = limits or ControlLimits()
         if (self.vertical_trial or self.yaw_trial) and limits is None:
             self.limits = replace(self.limits, acknowledgement_seconds=1.)
@@ -436,13 +440,13 @@ class ControlSupervisor:
         self.pending_intent_id = self.pending_sent_at = None
         self.action_acknowledged = False
         self.transition_started = now
-        if action in (FlightAction.LAND, FlightAction.TAKEOFF):
+        if action in (FlightAction.LAND, FlightAction.FORCE_LANDING, FlightAction.TAKEOFF):
             self.landing_episode += 1
             self.land_acknowledged = False
-            self.land_requested_at = now if action is FlightAction.LAND else None
+            self.land_requested_at = now if action is not FlightAction.TAKEOFF else None
             self.land_route_key = None
             self.landing_challenge_key = None
-            if action is FlightAction.LAND and self.semantic_backend:
+            if action is not FlightAction.TAKEOFF and self.semantic_backend:
                 # LAND remains available for recovery even without the extra
                 # evidence needed by the separate, explicit confirmation.
                 try:self.land_route_key = self.backend.landing_route_key(now)
@@ -581,7 +585,7 @@ class ControlSupervisor:
                         request_action=FlightAction(request.payload[0]).name.lower(), **reply.as_dict())
             if reply.accepted:
                 self.action_acknowledged = True
-                if request.payload == bytes([FlightAction.LAND]):
+                if request.payload[0] in (FlightAction.LAND, FlightAction.FORCE_LANDING):
                     self.land_acknowledged = True
             elif request.payload[0] in self.LANDING_ACTIONS:
                 self.fault_reason = self.fault_reason or 'landing_rejected'
@@ -676,7 +680,9 @@ class ControlSupervisor:
             try:
                 self._send_control(self.control[0], now)
                 self.next_control_send = now + self.limits.control_interval
-            except Exception:
+            except Exception as error:
+                # Keep the refusal so a send failure can be diagnosed later.
+                self._event(now, 'control_send_error', error=type(error).__name__, detail=str(error)[:120])
                 self._failsafe(now, 'control_send_failed')
 
     def tick(self):
@@ -695,7 +701,8 @@ class ControlSupervisor:
         if not isinstance(channels,(list,tuple)) or len(channels)!=4 or any(
                 type(v) is not int or abs(v)>self.limits.maximum_channel for v in channels):
             raise IntentRejected('control_channels_invalid_or_limit')
-        if self.yaw_trial and not trial_channels_allowed(channels,acquisition_trial=self.acquisition_trial):
+        if self.yaw_trial and not trial_channels_allowed(channels,acquisition_trial=self.acquisition_trial,
+                translation_trial=self.translation_trial):
             raise IntentRejected('yaw_trial_requires_yaw_only')
 
     def _consume_confirmation(self, operation, token, now):
@@ -916,7 +923,9 @@ class ControlSupervisor:
             self.flight_started, self.landing_confirmed = True, False
             self._transition(now, 'taking_off', 'takeoff_requested')
             self._action(FlightAction.TAKEOFF, now,aircraft_key=aircraft_key,ingress=ingress)
-        elif action == 'land':
+        elif action in ('land', 'force_land'):
+            # FORCE_LANDING skips the aircraft's landing protection hover.
+            native = FlightAction.FORCE_LANDING if action == 'force_land' else FlightAction.LAND
             recovery = self.state in ('landing', 'fault') and self.flight_started
             if self.state not in ('taking_off', 'flying') and not recovery:
                 raise IntentRejected('invalid_state')
@@ -932,7 +941,7 @@ class ControlSupervisor:
             if recovery:
                 self._event(now, 'landing_recovery_requested', fault_reason=self.fault_reason)
             if not self.semantic_backend:self._send_control((0, 0, 0, 0), now, ingress=ingress)
-            self._action(FlightAction.LAND, now,ingress=ingress)
+            self._action(native, now,ingress=ingress)
             self._transition(now, 'landing', 'landing_recovery_requested' if recovery else 'landing_requested')
         elif action == 'control':
             if self.vertical_trial:
@@ -980,6 +989,7 @@ class ControlSupervisor:
                     'vertical_trial': self.vertical_trial,
                     'yaw_trial': self.yaw_trial,
                     'acquisition_trial': self.acquisition_trial,
+                    'translation_trial': self.translation_trial,
                     'live_flight_enabled': self.mode is ControllerMode.FLIGHT, 'synthetic': self.mode is ControllerMode.SIMULATE,
                     'connected': bool(self.backend and self.backend.connected),
                     'fault_reason': self.fault_reason, 'journal_healthy': self.journal_healthy,
@@ -1035,6 +1045,14 @@ class ControlSupervisor:
             self._event(self._now(), event, **metadata)
             if not self.journal_healthy:
                 raise IntentRejected('journal_unavailable')
+
+    def resume(self):
+        """A new parent adopted this owner. The stop's failsafe state stays."""
+        with self.lock:
+            if not self.stopping:
+                return
+            self.stopping = False
+            self._event(self._now(), 'controller_resumed', state=self.state)
 
     def stop(self, reason='controller_stopped'):
         if reason not in {'controller_stopped', 'controller_parent_timeout',

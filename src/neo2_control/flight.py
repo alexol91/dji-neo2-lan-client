@@ -17,12 +17,28 @@ DEFAULT_YAW_CHANNEL_LIMIT = 200
 MAX_YAW_CHANNEL_LIMIT = 600
 ACQUISITION_ALTITUDE_LIMIT = 1.8
 ACQUISITION_VERTICAL_CHANNEL_LIMIT = 200
+TRANSLATION_HORIZONTAL_CHANNEL_LIMIT = 600
+TRANSLATION_VERTICAL_CHANNEL_LIMIT = 400
 
 
-def trial_channels_allowed(channels, *, acquisition_trial=False):
-    """Both trial profiles forbid horizontal motion; scan permits bounded lift."""
-    return (not any(channels[:2]) and
-        (abs(channels[2])<=ACQUISITION_VERTICAL_CHANNEL_LIMIT if acquisition_trial else channels[2]==0))
+def trial_channels_allowed(channels, *, acquisition_trial=False, translation_trial=False):
+    """Trial profiles forbid horizontal motion unless the translation extension
+    bounds it; both extensions permit bounded lift. They are exclusive."""
+    horizontal = (all(abs(v)<=TRANSLATION_HORIZONTAL_CHANNEL_LIMIT for v in channels[:2])
+        if translation_trial else not any(channels[:2]))
+    return (horizontal and
+        (abs(channels[2])<=ACQUISITION_VERTICAL_CHANNEL_LIMIT if acquisition_trial
+         else abs(channels[2])<=TRANSLATION_VERTICAL_CHANNEL_LIMIT if translation_trial
+         else channels[2]==0))
+
+
+def validate_trial_extensions(*, yaw_trial, acquisition_trial, translation_trial):
+    if type(acquisition_trial) is not bool or acquisition_trial and not yaw_trial:
+        raise ValueError('acquisition_trial_requires_yaw_profile')
+    if type(translation_trial) is not bool or translation_trial and not yaw_trial:
+        raise ValueError('translation_trial_requires_yaw_profile')
+    if acquisition_trial and translation_trial:
+        raise ValueError('trial_extensions_are_exclusive')
 
 
 def validate_yaw_channel_limit(value, *, yaw_trial):

@@ -220,7 +220,7 @@ class RemoteTargetRunner:
             else:
                 if action=='keepalive' and self.program is not None:
                     raise IntentRejected('motion_program_active')
-                if action in ('land','close','disarm','reconnect','reset','confirm_landing','confirm_ground'):
+                if action in ('land','force_land','close','disarm','reconnect','reset','confirm_landing','confirm_ground'):
                     self.clear(action)
                 result=c.handle(action,parameters,ingress=self._local(source))
                 preparing_takeoff=(action=='prepare' and parameters.get('operation')=='takeoff')

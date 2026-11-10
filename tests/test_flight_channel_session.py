@@ -63,7 +63,7 @@ class FlightPeer(CameraPeer):
         self.flight_frames.append(inner)
         self.record_allocation(inner)
         if (inner.sender, inner.receiver, inner.cmd_type, inner.cmd_set, inner.cmd_id) == (2, 3, 0x40, 3, 0x2a):
-            assert inner.payload in (b'\x01', b'\x02')
+            assert inner.payload in (b'\x01', b'\x02', b'\x1f')
             if self.observed_action_replies:
                 if inner.payload==b'\2':
                     return DumlPacket(inner.receiver,inner.sender,inner.seq,0x80,3,0x2a,b'\0').encode()

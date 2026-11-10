@@ -202,8 +202,8 @@ let now=0,windows=0,blobReads=0,finishWindow,finishPost,frameIdentifier='frame-o
 const swappedWindow=scenario.match(/^window_swap_(owner|connection)_(open|ground|recover|land)$/);
 const posts=[],signals=[],elements=new Map(),listeners=new Map();
 function element(id){
-  if(!elements.has(id))elements.set(id,{disabled:false,hidden:false,textContent:'',value:0,src:'',
-    classList:{toggle(){},add(){},remove(){}},close(){},showModal(){},addEventListener(){}});
+  if(!elements.has(id))elements.set(id,{disabled:false,hidden:false,textContent:'',value:0,src:'',handlers:{},
+    classList:{toggle(){},add(){},remove(){}},close(){},showModal(){},addEventListener(type,handler){this.handlers[type]=handler;}});
   return elements.get(id);
 }
 const status={now:100,state:'flying',connected:true,possible_airborne:true,
@@ -236,6 +236,39 @@ if(scenario.startsWith('yaw_')){
   if(scenario==='yaw_custom_limits')Object.assign(status.limits,{maximum_channel:75,maximum_flight_seconds:12,maximum_altitude_m:.8});
   if(scenario==='yaw_missing_limit')delete status.limits.maximum_channel;
   if(scenario==='yaw_overlarge_limit')status.limits.maximum_channel=250;
+  if(scenario.startsWith('yaw_translation')){
+    status.translation_trial=true;status.limits.maximum_channel=scenario==='yaw_translation_limit'?450:600;
+    if(scenario==='yaw_translation_amplitude')element('translation-amplitude').value='400';
+  }
+}
+if(scenario.startsWith('hold_takeoff')){
+  Object.assign(status,scenario==='hold_takeoff_after_landing'?{state:'fault',possible_airborne:true}:
+    scenario==='hold_takeoff_after_recovery'?{state:'fault',possible_airborne:true,fault_reason:'unresolved_previous_flight',
+      recovery:{required:true,peer_match:true,reason:'unresolved_previous_flight'}}:{state:'ready',possible_airborne:false});
+  Object.assign(status.telemetry,{grounded:true,motors_on:false,flying:false});
+}
+if(scenario.startsWith('camera_keys')){
+  status.connection.camera={ready:true,capabilities:{pitch:true},pitch_limits:{minimum:-30,maximum:0},
+    commanded_pitch:scenario==='camera_keys_floor'?-30:-10,pending:null};
+}
+if(scenario.startsWith('safety_')){
+  Object.assign(status,{state:'fault',fault_reason:{safety_stale:'telemetry_stale',safety_unknown:'new_reason_code',safety_none:null}[scenario]});
+}
+if(scenario==='disconnect_after_aborted_takeoff'){
+  Object.assign(status,{state:'fault',possible_airborne:true});
+  Object.assign(status.telemetry,{grounded:null,motors_on:false,flying:false});
+}
+if(scenario.startsWith('ground_')){
+  Object.assign(status,{state:scenario==='ground_fault_reset'?'fault':'not_ready',possible_airborne:false});
+  Object.assign(status.telemetry,{grounded:true,motors_on:false,flying:false});
+}
+if(scenario.startsWith('proximity_')){
+  status.connection.proximity={received_at:99.9,age_seconds:scenario==='proximity_stale'?1.5:.1,
+    up_raw:2280,down_raw:null,horizontal_count:360,sectors_min_raw:[900,null,700,...Array(69).fill(null)]};
+}
+if(scenario.startsWith('graded_')){
+  Object.assign(status,{yaw_trial:true,translation_trial:true,vertical_trial:false});
+  status.limits={maximum_channel:600,maximum_flight_seconds:30,maximum_altitude_m:1.5,maximum_distance_m:5};
 }
 const clone=value=>JSON.parse(JSON.stringify(value));
 const reply=data=>({ok:true,status:200,json:async()=>data});
@@ -300,7 +333,7 @@ const context={document:{getElementById:element,querySelector:()=>({content:'fix
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 (async()=>{
   const source=fs.readFileSync(process.argv[1],'utf8');
-  await vm.runInNewContext('(async()=>{'+source+`;globalThis.ui={api,renew,requestLand,frame,liveImage,render,invalidateOperatorContext,
+  await vm.runInNewContext('(async()=>{'+source+`;globalThis.ui={api,renew,requestLand,frame,liveImage,render,invalidateOperatorContext,holdTick,
     seed(){lease='fixture';held=true;},age(){render(current)},
     evidence(){return {lease,held,frameAt,frameAgeSeconds,frameId,frameUrl,ages:current.telemetry.component_age_seconds}}
   };})()`,context);
@@ -326,10 +359,109 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
     assert.equal(context.ui.evidence().lease,null);assert.equal(context.ui.evidence().held,false);
     assert.equal(context.ui.evidence().frameUrl,null);
     await context.ui.renew();assert.equal(posts.length,0);
+  }else if(scenario.startsWith('hold_takeoff')){
+    // Live preview and status keep arriving during the countdown.
+    const tick=async ms=>{now+=ms;frameIdentifier='frame-'+now;await context.ui.frame();context.ui.render({...clone(status),_client_received_at:now});context.ui.holdTick();await settle();};
+    await tick(0);
+    assert.equal(element('hold-takeoff').disabled,false);
+    if(scenario==='hold_takeoff_after_recovery'){
+      // Telemetry reports the aircraft down: no landing is offered.
+      assert.equal(element('land').disabled,true);assert.equal(element('force-land').hidden,true);
+    }
+    const button=element('hold-takeoff'),pointer={button:0,pointerId:1,preventDefault(){}};
+    if(scenario==='hold_takeoff_release_early'){
+      button.handlers.pointerdown(pointer);await tick(2000);button.handlers.pointerup(pointer);
+      for(let i=0;i<40;i++)await tick(100);
+      assert.equal(posts.length,0);assert(/relâché avant 5 s/.test(element('message').textContent));
+    }else{
+    if(scenario==='hold_takeoff_pointer')button.handlers.pointerdown(pointer);else button.onclick();
+    for(let i=0;i<49;i++)await tick(100);
+    assert.equal(posts.length,0);
+    if(scenario==='hold_takeoff_short'){
+      element('hold-takeoff').onclick();await tick(200);
+      assert.equal(posts.length,0);
+    }else{
+      await tick(100);for(let i=0;i<20;i++)await settle();
+      assert.deepEqual(posts.map(p=>[p.action,p.parameters.operation]),[['prepare','ground'],['confirm_ground',undefined],
+        ...(['hold_takeoff_after_landing','hold_takeoff_after_recovery'].includes(scenario)?[['reset',undefined]]:[]),
+        ['prepare','arm'],['arm',undefined],['prepare','takeoff'],['takeoff',undefined]]);
+      if(scenario==='hold_takeoff_pointer'){
+        // Releasing after the order was sent neither cancels nor lands.
+        const sent=posts.length;button.handlers.pointerup(pointer);await tick(100);
+        assert.equal(posts.filter(p=>p.action==='land').length,0);assert.equal(posts.length>=sent,true);
+      }
+    }
+    }
+  }else if(scenario.startsWith('camera_keys')){
+    context.ui.render({...clone(status),_client_received_at:now});
+    const key=code=>listeners.get('keydown')({code,target:{matches:()=>false},preventDefault(){}});
+    key('KeyK');for(let i=0;i<10;i++)await settle();
+    key('KeyJ');key('KeyL');for(let i=0;i<10;i++)await settle();
+    const pitches=posts.filter(p=>p.action==='pitch').map(p=>p.parameters.degrees);
+    assert.deepEqual(pitches,scenario==='camera_keys_floor'?[]:[-15]);
+    key('KeyI');for(let i=0;i<10;i++)await settle();
+    assert.deepEqual(posts.filter(p=>p.action==='pitch').map(p=>p.parameters.degrees),scenario==='camera_keys_floor'?[-25]:[-15,-5]);
+  }else if(scenario.startsWith('safety_')){
+    context.ui.render({...clone(status),_client_received_at:now});
+    const banner=element('safety-banner');
+    assert.equal(banner.hidden,scenario==='safety_none');
+    if(scenario==='safety_stale')assert(/Arrêt de sécurité : télémétrie du drone reçue en retard/.test(banner.textContent));
+    if(scenario==='safety_unknown')assert.equal(banner.textContent,'Arrêt de sécurité : new_reason_code');
+  }else if(scenario==='disconnect_after_aborted_takeoff'){
+    context.ui.render({...clone(status),_client_received_at:now});
+    assert.equal(element('disconnect').disabled,false);
+    await element('disconnect').onclick();await settle();
+    assert.deepEqual(posts.map(p=>p.action),['prepare','confirm_ground','close']);
+    status.telemetry.motors_on=true;context.ui.render({...clone(status),_client_received_at:now});
+    assert.equal(element('disconnect').disabled,true);
+  }else if(scenario.startsWith('ground_')){
+    context.ui.render({...clone(status),_client_received_at:now});
+    await element('ground').onclick();await settle();
+    assert.deepEqual(posts.map(p=>p.action),scenario==='ground_fault_reset'?['prepare','confirm_ground','reset']:['prepare','confirm_ground']);
+    context.ui.render({...clone(status),_client_received_at:now});
+    assert.equal(element('ground-state').textContent,'Confirmé · 5 s');
+    now+=3200;context.ui.render({...clone(status),_client_received_at:now});
+    assert.equal(element('ground-state').textContent,'Confirmé · 2 s');
+  }else if(scenario.startsWith('proximity_')){
+    context.ui.render({...clone(status),_client_received_at:now});
+    const text=element('proximity-summary').textContent;
+    assert(text.includes('plus proche 700')&&text.includes('haut 2280')&&text.includes('bas —')&&text.includes('2/72 secteurs'),text);
+    assert.equal(text.startsWith('Mesure périmée'),scenario==='proximity_stale');
+    delete status.connection.proximity;context.ui.render({...clone(status),_client_received_at:now});
+    assert.equal(element('proximity-summary').textContent,'Aucune mesure reçue.');
+  }else if(scenario.startsWith('graded_')){
+    context.ui.seed();
+    const event=(code,repeat=false)=>({code,repeat,target:{matches:()=>false},preventDefault(){}});
+    const press=code=>{listeners.get('keydown')(event(code));listeners.get('keyup')(event(code));};
+    const advance=ms=>{now+=ms;context.ui.render({...clone(status),_client_received_at:now});};
+    const channels=async()=>{posts.length=0;await context.ui.renew();assert.equal(posts.length,1);return posts[0].parameters.channels;};
+    listeners.get('keydown')(event('Space'));
+    if(scenario==='graded_taps'){
+      press('KeyW');assert.equal((await channels())[1],134);
+      advance(250);press('KeyW');assert.equal((await channels())[1],190);
+      advance(250);press('KeyW');advance(250);press('KeyW');assert.equal((await channels())[1],268);
+      advance(1001);assert.equal((await channels())[1],0);
+    }else if(scenario==='graded_hold'){
+      listeners.get('keydown')(event('ArrowLeft'));
+      for(let i=0;i<5;i++){advance(40);listeners.get('keydown')(event('ArrowLeft',true));}
+      assert.equal((await channels())[0],-134);
+      advance(50);assert.equal((await channels())[0],-600);
+      listeners.get('keyup')(event('ArrowLeft'));assert.equal((await channels())[0],0);
+    }else if(scenario==='graded_wasd'){
+      press('ArrowUp');let c=await channels();assert.deepEqual(c,[0,0,89,0]);
+      press('KeyD');c=await channels();assert.deepEqual(c,[0,0,89,134]);
+      press('ArrowDown');press('KeyA');c=await channels();assert.deepEqual(c,[0,0,0,0]);
+      advance(1001);press('KeyS');press('KeyL');c=await channels();assert.deepEqual(c,[0,-134,0,134]);
+      press('KeyJ');c=await channels();assert.deepEqual(c,[0,-134,0,0]);
+    }else if(scenario==='graded_yaw'){
+      press('KeyE');press('KeyE');assert.equal((await channels())[3],190);
+      press('KeyA');assert.equal((await channels())[3],56);
+      for(let i=0;i<18;i++)press('KeyE');assert.equal((await channels())[3],600-134);
+    }
   }else if(scenario.startsWith('yaw_')){
     context.ui.seed();
     const event=code=>({code,target:{matches:()=>false},preventDefault(){}});
-    for(const key of ['Space','ArrowUp','ArrowRight','KeyR'])listeners.get('keydown')(event(key));
+    for(const key of ['Space','KeyW','ArrowRight','ArrowUp'])listeners.get('keydown')(event(key));
     if(scenario!=='yaw_no_auto')listeners.get('keydown')(event(scenario==='yaw_negative'?'KeyA':'KeyE'));
     if(scenario==='yaw_both')listeners.get('keydown')(event('KeyA'));
     if(scenario==='yaw_profile_transition'){status.yaw_trial=true;context.ui.render(clone(status));}
@@ -340,9 +472,19 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
       assert.equal(posts.length,1);assert.equal(windows,1);
       if(scenario==='yaw_vertical_unchanged'){
         assert.equal(posts[0].action,'keepalive');assert(element('yaw-guide').hidden);
+      }else if(scenario.startsWith('yaw_translation')){
+        // One tap within the window is 25 %: the lowest effective amplitude.
+        // One tap each: 5 % of maximum speed = maximum*sqrt(0.05).
+        const horizontal={yaw_translation:134,yaw_translation_amplitude:89,yaw_translation_limit:101}[scenario];
+        const yaw=scenario==='yaw_translation_limit'?101:134;
+        assert.deepEqual(posts[0].parameters.channels,[horizontal,horizontal,89,yaw]);
+        assert.equal(element('movement-guide').hidden,false);assert.equal(element('vertical-guide').hidden,false);
+        assert.equal(element('translation-control').hidden,false);
+        assert(/translation horizontale/i.test(element('trial-limits').textContent));
       }else{
+        // One tap is 5 % of the maximum speed: maximum*sqrt(0.05).
         const expected=scenario==='yaw_normal_profile'?[250,250,250,250]:[0,0,0,
-          scenario==='yaw_negative'?-200:scenario==='yaw_both'||scenario==='yaw_missing_limit'?0:scenario==='yaw_custom_limits'?75:200];
+          scenario==='yaw_negative'?-45:scenario==='yaw_both'||scenario==='yaw_missing_limit'?0:scenario==='yaw_custom_limits'?17:scenario==='yaw_overlarge_limit'?56:45];
         assert.deepEqual(posts[0].parameters.channels,expected);
         assert.equal(element('movement-guide').hidden,scenario!=='yaw_normal_profile');
         assert.equal(element('vertical-guide').hidden,scenario!=='yaw_normal_profile');
@@ -352,7 +494,7 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
         assert(element('trial-limits').textContent.includes('12 s'));assert(element('trial-limits').textContent.includes('0.8 m'));
       }
       if(scenario==='yaw_release'){
-        listeners.get('keyup')(event('Space'));await settle();
+        listeners.get('keydown')(event('Escape'));await settle();
         assert.equal(posts.filter(p=>p.action==='land').length,1);
         await context.ui.renew();assert.equal(posts.filter(p=>p.action==='control').length,1);
       }
@@ -443,6 +585,9 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
     'frame_duplicate','frame_new_id',
     'yaw_positive','yaw_negative','yaw_both','yaw_custom_limits','yaw_missing_limit','yaw_overlarge_limit',
     'yaw_release','yaw_normal_profile','yaw_vertical_unchanged','yaw_profile_transition','yaw_no_auto',
+    'yaw_translation','yaw_translation_amplitude','yaw_translation_limit',
+    'graded_taps','graded_hold','graded_yaw','graded_wasd','proximity_fresh','proximity_stale',
+    'ground_fault_reset','ground_ready_no_reset','hold_takeoff','hold_takeoff_short','hold_takeoff_after_landing','hold_takeoff_after_recovery','hold_takeoff_pointer','hold_takeoff_release_early','disconnect_after_aborted_takeoff','safety_stale','safety_unknown','safety_none','camera_keys','camera_keys_floor',
 ])
 def test_pc_ingress_priority_and_conservative_browser_freshness(scenario):
     source=Path(__file__).resolve().parents[1]/'src/neo2_control/web/flight.js'

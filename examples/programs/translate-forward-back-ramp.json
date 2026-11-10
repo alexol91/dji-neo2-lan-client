@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "finish": "land",
+  "steps": [
+    {"kind": "hold", "seconds": 1.0},
+    {"kind": "translate", "seconds": 0.4, "right": 0, "forward": 400, "up": 0},
+    {"kind": "hold", "seconds": 1.5},
+    {"kind": "translate", "seconds": 0.4, "right": 0, "forward": -400, "up": 0},
+    {"kind": "hold", "seconds": 1.5},
+    {"kind": "translate", "seconds": 0.4, "right": 0, "forward": 600, "up": 0},
+    {"kind": "hold", "seconds": 1.5},
+    {"kind": "translate", "seconds": 0.4, "right": 0, "forward": -600, "up": 0},
+    {"kind": "hold", "seconds": 1.5}
+  ]
+}

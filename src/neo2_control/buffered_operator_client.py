@@ -105,7 +105,7 @@ class BufferedFlightOperatorClient(FlightOperatorClient):
             if self._landing_active is not None:raise OperatorError('operator_mutation_busy')
             if self._mutation.acquire(blocking=False):
                 lock=self._mutation
-            elif (endpoint=='intent' and action=='land' and self._active is not None
+            elif (endpoint=='intent' and action in ('land','force_land') and self._active is not None
                     and (self._active[1]=='camera' or self._active[2] in self.PREEMPTIBLE)
                     and self._landing.acquire(blocking=False)):
                 lock=self._landing

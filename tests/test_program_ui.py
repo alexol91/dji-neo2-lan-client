@@ -142,7 +142,7 @@ const event=code=>({code,target:{matches:()=>false},preventDefault(){}});
     assert.equal(context.ui.state().activeProgramId,null);assert.equal(context.ui.state().lease,'fixture');
     assert(!posts.some(p=>p.action==='land'));
   }else if(scenario==='release'||scenario==='blur'){
-    if(scenario==='release')listeners.get('keyup')(event('Space'));else listeners.get('blur')();
+    if(scenario==='release')listeners.get('keydown')(event('Escape'));else listeners.get('blur')();
     await settle();await context.ui.renew();assert.deepEqual(posts.map(p=>p.action),['program_start','land']);
   }else if(scenario==='land_over_renew'){
     blockedAction='program_keepalive';const renewal=context.ui.renew();await settle();

@@ -11,7 +11,7 @@ import re
 import secrets
 
 from .yaw_rotation import YawRotation
-from .flight import MAX_YAW_CHANNEL_LIMIT
+from .flight import MAX_YAW_CHANNEL_LIMIT, TRANSLATION_HORIZONTAL_CHANNEL_LIMIT
 
 
 def finite(value,minimum,maximum):
@@ -37,7 +37,8 @@ class MotionProgram:
             raise ValueError('motion_program_invalid')
         for step in self.steps:
             if (not isinstance(step.channels,tuple) or len(step.channels)!=4
-                    or any(type(v) is not int or abs(v)>250 for v in step.channels[:3])
+                    or any(type(v) is not int or abs(v)>TRANSLATION_HORIZONTAL_CHANNEL_LIMIT for v in step.channels[:2])
+                    or type(step.channels[2]) is not int or abs(step.channels[2])>250
                     or type(step.channels[3]) is not int or abs(step.channels[3])>MAX_YAW_CHANNEL_LIMIT):
                 raise ValueError('motion_channels_invalid')
             if step.kind=='rotate':
@@ -71,7 +72,10 @@ class MotionProgram:
             elif kind=='translate' and set(entry)=={'kind','seconds','right','forward','up'}:
                 if not finite(entry['seconds'],.2,5.):raise ValueError('motion_duration_invalid')
                 axes=tuple(entry[name] for name in ('right','forward','up'))
-                if any(type(v) is not int or abs(v)>250 for v in axes) or not any(axes):
+                # Horizontal amplitudes above 250 are admitted only by the
+                # translation trial profile; the supervisor enforces its cap.
+                if (any(type(v) is not int or abs(v)>TRANSLATION_HORIZONTAL_CHANNEL_LIMIT for v in axes[:2])
+                        or type(axes[2]) is not int or abs(axes[2])>250 or not any(axes)):
                     raise ValueError('motion_translation_invalid')
                 steps.append(MotionStep(kind,float(entry['seconds']),(*axes,0)))
             elif kind=='rotate' and set(entry) in (

@@ -38,6 +38,7 @@ class Harness:
         self.trace=[];self.sessions=[];self.failure=None
         self.ble_cleanup=self.wifi_cleanup=self.socket_cleanup=True
         self.omit_socket_callback=False
+        self.connect_failures=0;self.captures=[];self.released=[]
         self.pause_ble=self.pause_cleanup=False
         self.release_ble=threading.Event();self.release_cleanup=threading.Event()
         self.config=FlightConfig('wlanusb0',tmp_path/'wlm.json',tmp_path/'ble.json',
@@ -60,10 +61,14 @@ class Harness:
                 if kwargs['stop_event'].is_set():raise asyncio.CancelledError
                 await asyncio.sleep(.005)
             if self.failure=='ble':raise RuntimeError('synthetic_ble_failure')
+            if self.connect_failures:
+                self.connect_failures-=1;self.captures.append(kwargs['capture_path'])
+                return result(state='failed',reason='setup_timeout',stage='connect',connection_cleanup_verified=True)
+            self.captures.append(kwargs['capture_path'])
             CREDS.save_new(kwargs['credentials_path'])
             await kwargs['while_connected']()
             while self.pause_cleanup and not self.release_cleanup.is_set():await asyncio.sleep(.005)
-            return result(state='complete',reason='credentials_saved',connection_cleanup_verified=self.ble_cleanup)
+            return result(state='complete',reason='credentials_saved',stage='complete',connection_cleanup_verified=self.ble_cleanup)
         finally:
             self.trace.append('ble.exit')
             kwargs['event_sink']('ble_cleanup_result',cleanup_verified=self.ble_cleanup)
@@ -282,8 +287,27 @@ def test_private_session_failure_diagnostic_retains_only_safe_codes(harness,mess
     assert h.backend.connection.status()['cleanup_verified']
 
 
-@pytest.mark.parametrize('changes',[{'interface':'bad/name'},{'duration':True},{'duration':601},
+@pytest.mark.parametrize('changes',[{'interface':'bad/name'},{'duration':True},{'duration':86401},
     {'ble_address':'bad'},{'wlm_identity_file':None},{'ble_identity_file':None},{'camera_preview':1}])
 def test_invalid_configuration_precedes_threads_files_and_radio(harness,changes):
     with pytest.raises(ValueError):replace(harness.config,**changes)
     assert not harness.trace and harness.backend.connection.thread is None
+
+
+def test_linkless_ble_connect_failure_releases_stale_link_and_retries(harness):
+    h=harness;h.connect_failures=2
+    h.backend.connection.ble_release=h.released.append
+    h.open()
+    assert h.released==['02:00:00:00:00:01']*2
+    assert [path.name for path in h.captures]==['ble.jsonl','ble-2.jsonl','ble-3.jsonl']
+    assert h.backend.connection.status()['phase']=='session_open'
+
+
+def test_ble_connect_retries_are_bounded(harness):
+    h=harness;h.connect_failures=99
+    h.backend.connection.ble_release=h.released.append
+    h.backend.open(time.monotonic())
+    wait_for(lambda:not h.backend.connection.thread.is_alive())
+    assert len(h.captures)==4 and len(h.released)==3
+    status=h.backend.connection.status()
+    assert status['phase']=='failed' and status['error']=='setup_timeout'

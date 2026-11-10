@@ -176,3 +176,34 @@ def test_parent_timeout_preserves_uncertain_flight_and_resource_cleanup_evidence
             owner.runtime.status()
             assert owner.runtime.final_received
         finally:owner.cleanup()
+
+
+def test_restart_adopts_retained_owner(tmp_path,monkeypatch):
+    # A service restart in flight must not strand the link: the retained
+    # owner hands it to the next service, which can still force a landing.
+    with ControllerPeer(FlightChannel()) as peer:
+        owner=Owner(tmp_path,monkeypatch,peer)
+        try:
+            owner.takeoff()
+            started=time.monotonic()
+            with pytest.raises(RuntimeError,match='retained'):owner.runtime.close()
+            assert time.monotonic()-started<10
+            first=owner.runtime.process
+            assert first.poll() is None
+            assert (tmp_path/'owner.jsonl.owner.sock').exists()
+            owner.runtime=ProcessControllerRuntime(tmp_path/'second.jsonl',mode='flight',flight_config=owner.config)
+            assert owner.runtime.adopted and owner.runtime.process.pid==first.pid
+            assert not (tmp_path/'owner.jsonl.owner.sock').exists()
+            status=owner.runtime.status()
+            assert status['connected'] and status['possible_airborne'] and not status['stopping']
+            assert status['controller_owner']['adopted']
+            owner.runtime.handle('force_land')
+            owner.drive(lambda s:any(p.payload==b'\x1f' for p in peer.flight_frames
+                                     if (p.cmd_set,p.cmd_id)==(3,0x2a)))
+            events=log(owner.journal)
+            assert [e['event'] for e in events if e['event'].startswith('controller_owner_ado')]==[
+                'controller_owner_adoptable','controller_owner_adopted']
+        finally:
+            try:owner.cleanup()
+            except RuntimeError:pass
+            if first.poll() is None:first.kill();first.wait(timeout=2)
