@@ -235,3 +235,11 @@ def test_recovery_finishes_interrupted_cleanup(mac, tmp_path):
     assert result["recovered"] and result["cleanup_verified"]
     assert mac.joined is None and not list(tmp_path.iterdir())
     assert asyncio.run(recover_macos_wifi("en0", tmp_path)) == {"recovered": False, "cleanup_verified": True}
+
+
+def test_journal_directories_are_private(tmp_path):
+    from neo2_control.wifi_macos import _journal
+    target = tmp_path / "flight-incidents" / "wifi"
+    _journal(target, "en0")
+    for folder in (tmp_path / "flight-incidents", target):
+        assert (folder.stat().st_mode & 0o777) == 0o700

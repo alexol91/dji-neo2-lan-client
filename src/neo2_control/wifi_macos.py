@@ -96,7 +96,16 @@ def _journal(directory: Path | None, interface: str) -> Path | None:
     if directory is None:
         return None
     directory = Path(directory)
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Every missing component is created private (0700): mkdir(parents=True) would give the
+    # parents default permissions, and the flight incident store refuses non-private parents.
+    missing = []
+    probe = directory
+    while not probe.exists():
+        missing.append(probe)
+        probe = probe.parent
+    for component in reversed(missing):
+        component.mkdir(mode=0o700)
+        os.chmod(component, 0o700)
     return directory / (hashlib.sha256(("macos-wifi:" + interface).encode()).hexdigest() + ".json")
 
 
