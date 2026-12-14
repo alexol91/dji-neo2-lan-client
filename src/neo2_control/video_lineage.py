@@ -18,6 +18,7 @@ import stat
 import sys
 import time
 
+from . import platform_compat
 from .hevc import HevcAnnexBFilter
 from .video_clock import inventory_hevc_clocks, _units
 from .video_export import (_path, _parent, _stamp, _deadline, _write, _run,
@@ -141,7 +142,7 @@ def build_video_lineage(source, output, *, pictures=(), nominal_fps=30, timeout=
     if not hasattr(av.CodecContext.create('hevc', 'r'), 'copy_opaque'):
         raise ValueError('video_lineage_requires_packet_opaque_support')
     source, output = _path(source), _path(output)
-    ffmpeg, limiter = (shutil.which(name) for name in ('ffmpeg', 'prlimit'))
+    ffmpeg, limiter = (shutil.which('ffmpeg'), platform_compat.limiter())
     if not ffmpeg or not limiter:
         raise ValueError('video_lineage_requires_ffmpeg_prlimit')
     deadline = time.monotonic() + timeout
@@ -161,7 +162,7 @@ def build_video_lineage(source, output, *, pictures=(), nominal_fps=30, timeout=
         made = True
         # Paths through the pinned directory descriptors do not follow a
         # replacement of the visible output name during this operation.
-        work = Path(f'/proc/self/fd/{scratch}')
+        work = Path(platform_compat.fd_path(scratch))
         digest = hashlib.sha256()
         total = prepared_bytes = 0
         filtered = _TrackedFilter()
@@ -204,7 +205,7 @@ def build_video_lineage(source, output, *, pictures=(), nominal_fps=30, timeout=
         _, worker_log = _run(_limited(limiter, sys.executable) +
             ['-m', 'neo2_control.video_lineage', '--worker'],
             directory_fd=root, deadline=deadline, stage='lineage_decode')
-        result_path = Path(f'/proc/self/fd/{root}')/'result.json'
+        result_path = Path(platform_compat.fd_path(root))/'result.json'
         if result_path.stat().st_size > MAX_JSON_BYTES:
             raise ValueError('video_lineage_json_limit')
         result = json.loads(result_path.read_bytes())
@@ -214,12 +215,12 @@ def build_video_lineage(source, output, *, pictures=(), nominal_fps=30, timeout=
             raise ValueError('video_lineage_source_changed')
         result['decoder']['process_log'] = worker_log
         os.unlink('result.json', dir_fd=root)
-        _json_new(Path(f'/proc/self/fd/{root}')/'manifest.json', result)
+        _json_new(Path(platform_compat.fd_path(root))/'manifest.json', result)
         return result
     except Exception as error:
         if made and root is not None:
             try:
-                _json_new(Path(f'/proc/self/fd/{root}')/'failure.json', {
+                _json_new(Path(platform_compat.fd_path(root))/'failure.json', {
                     'success': False, 'error': type(error).__name__, 'reason': str(error),
                     'diagnostics': getattr(error, 'diagnostics', None)})
             except OSError:

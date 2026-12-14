@@ -16,6 +16,7 @@ from .camera import CameraChannel
 from .session import run_session
 from .wifi_link import _require_idle_wifi_interface
 from .device_lease import DeviceLease
+from . import platform_compat
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,7 @@ class CameraConfig:
     def __post_init__(self):
         if not isinstance(self.interface,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}',self.interface):
             raise ValueError('invalid_camera_interface')
-        if not re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}',self.ble_address):
+        if not platform_compat.valid_ble_address(self.ble_address):
             raise ValueError('invalid_camera_ble_address')
         if type(self.duration) not in (int,float) or not math.isfinite(self.duration) or not 0<self.duration<=600:
             raise ValueError('camera_duration_must_be_in_0_600')
@@ -53,6 +54,8 @@ class CameraConsole:
         self.session_runner=session_runner or run_session
         self.ble_runner=ble_runner or run_ble_wifi_setup
         self.wifi_factory=wifi_factory
+        if route_guard is None and platform_compat.IS_DARWIN:
+            from .wifi_macos import require_wifi_ready as route_guard
         self.route_guard=route_guard or _require_idle_wifi_interface
         self.lease_factory=lease_factory
         self.lock=threading.RLock()
@@ -142,7 +145,10 @@ class CameraConsole:
 
     async def _connect_and_run(self):
         generation=self.generation
-        if self.wifi_factory is None:
+        if self.wifi_factory is None and platform_compat.IS_DARWIN:
+            from .wifi_macos import MacWifiLink
+            factory=MacWifiLink
+        elif self.wifi_factory is None:
             from .wifi_memory import MemoryWifiLink
             factory=MemoryWifiLink
         else:factory=self.wifi_factory

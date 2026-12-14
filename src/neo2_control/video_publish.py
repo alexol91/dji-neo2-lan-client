@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 from urllib.parse import quote, urlencode, urlsplit
+from . import platform_compat
 
 MAX_SEGMENT_BYTES = 2_500_000
 MAX_RESPONSE_BYTES = 1_048_576
@@ -377,7 +378,7 @@ class ManagedPublisher:
             self.stop_fd = stop_write
             os.set_blocking(status_read, False)
             os.set_blocking(stop_write, False)
-            limiter = shutil.which('prlimit')
+            limiter = platform_compat.limiter()
             if limiter is None:
                 raise OSError
             command = [limiter, '--as=402653184', '--nofile=64', '--', sys.executable,

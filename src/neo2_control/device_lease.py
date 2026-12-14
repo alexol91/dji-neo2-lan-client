@@ -10,13 +10,14 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+from . import platform_compat
 
 
 class DeviceLease:
     def __init__(self, interface, address, *, directory=None):
         if not isinstance(interface,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}',interface):
             raise ValueError('invalid_owned_wifi_interface')
-        if not isinstance(address,str) or not re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}',address):
+        if not isinstance(address,str) or not platform_compat.valid_ble_address(address):
             raise ValueError('invalid_owned_drone_address')
         self.directory=Path(directory) if directory is not None else Path(tempfile.gettempdir())/f'neo2-control-{os.getuid()}'
         self.keys=sorted(hashlib.sha256(value.encode()).hexdigest() for value in

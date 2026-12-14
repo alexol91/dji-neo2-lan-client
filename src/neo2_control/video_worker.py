@@ -23,6 +23,7 @@ import time
 from .video import VideoError
 from .video_export import _limited, _ENV
 from .video_stream import DecodedObservation, IncrementalHevcDecoder, LatestDecodedFrame, _context, _finite
+from . import platform_compat
 
 INPUT_HEADER = struct.Struct('!QddB')
 OUTPUT_HEADER = struct.Struct('!II')
@@ -125,7 +126,7 @@ class ManagedHevcDecoder:
             self.started = True
         child = None
         try:
-            limiter = shutil.which('prlimit')
+            limiter = platform_compat.limiter()
             if limiter is None:
                 raise ValueError('worker_requires_prlimit')
             self.ingress, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)

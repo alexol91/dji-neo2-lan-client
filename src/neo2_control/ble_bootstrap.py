@@ -22,6 +22,7 @@ import threading
 import time
 from typing import Any, Awaitable, Callable
 
+from . import platform_compat
 from .ble import _load_bleak_client, temporary_connection_intervals
 from .capture import CaptureRecorder
 from .duml import DumlPacket, DumlSequence
@@ -480,8 +481,8 @@ async def run_ble_wifi_setup(
     stop_event: threading.Event | None = None,
     event_sink: Callable[..., None] | None = None,
 ) -> BleSetupResult:
-    if not re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}', address):
-        raise ValueError('a Linux BLE address must contain six hexadecimal octets')
+    if not platform_compat.valid_ble_address(address):
+        raise ValueError('a BLE address must be six hexadecimal octets (or a CoreBluetooth UUID on macOS)')
     if not math.isfinite(timeout) or not 0 < timeout <= 120:
         raise ValueError('setup timeout must be finite and between 0 and 120 seconds')
     if not math.isfinite(request_timeout) or not 0 < request_timeout <= timeout:

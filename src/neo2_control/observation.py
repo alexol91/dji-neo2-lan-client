@@ -16,6 +16,7 @@ import secrets
 import threading
 import time
 
+from . import platform_compat
 from .session import run_session
 from .wifi_status import age_wifi_control
 from .battery import age_battery
@@ -70,7 +71,7 @@ class ObservationConfig:
             raise ValueError('observation WLM identity must be a local file path')
         if self.ble_address is not None:
             if (not isinstance(self.ble_address, str)
-                or not re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}', self.ble_address)
+                or not platform_compat.valid_ble_address(self.ble_address)
                 or not isinstance(self.ble_identity_file, (str, Path)) or not str(self.ble_identity_file)
                 or self.wlm_identity_file is None or self.credentials_file is not None):
                 raise ValueError('BLE observation requires separate local BLE/WLM identities and no credentials input')

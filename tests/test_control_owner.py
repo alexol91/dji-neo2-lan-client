@@ -6,6 +6,8 @@ from pathlib import Path
 import select
 import signal
 import socket
+import struct
+from neo2_control import platform_compat
 import subprocess
 import sys
 import time
@@ -298,7 +300,8 @@ def test_ipc_decoder_rejects_nonfinite_duplicate_nonobject_and_oversized(payload
 
 
 def start_raw_owner(tmp_path):
-    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    parent, child = (platform_compat.ipc_configure(end) for end in
+                     socket.socketpair(socket.AF_UNIX, platform_compat.IPC_SOCKET_TYPE))
     process = subprocess.Popen([sys.executable, '-m', 'neo2_control.control_owner',
                                 str(child.fileno()), str(tmp_path / 'raw.jsonl')],
                                pass_fds=(child.fileno(),), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -329,7 +332,10 @@ def test_child_rejects_stale_replayed_and_malformed_ipc_before_open(tmp_path, fa
         elif fault == 'unknown':
             request['operation'] = 'unknown'
         if fault == 'oversized':
-            channel.send(b'x' * 32769)
+            if platform_compat.IPC_SOCKET_TYPE == socket.SOCK_SEQPACKET:
+                channel.send(b'x' * 32769)
+            else:  # stream framing: a frame that declares more than the packet limit
+                channel.sendall(struct.pack('!I', 32769) + b'x' * 32769)
         else:
             _send(channel, request)
         process.wait(timeout=2)

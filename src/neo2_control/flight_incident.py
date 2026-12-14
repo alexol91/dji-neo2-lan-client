@@ -17,6 +17,7 @@ import re
 import secrets
 import stat
 import threading
+from . import platform_compat
 
 
 _FORMAT = 'neo2-control/flight-incident/v1'
@@ -68,8 +69,7 @@ class FlightIncidentStore:
     """
 
     def __init__(self, directory, address):
-        if not isinstance(address, str) or re.fullmatch(
-                r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}', address) is None:
+        if not platform_compat.valid_ble_address(address):
             raise ValueError('invalid_flight_incident_address')
         self.directory = Path(directory)
         if '..' in self.directory.parts or '\0' in str(self.directory):

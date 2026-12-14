@@ -17,6 +17,7 @@ import threading
 import time
 
 from .hevc import HevcAnnexBFilter
+from . import platform_compat
 
 MAX_INPUT_BYTES = 4 * 1024 * 1024
 MAX_QUEUED_CHUNKS = 4096
@@ -55,7 +56,7 @@ class HlsVideo:
                 raise ValueError('video directory must be separate from session inputs and outputs')
         if self.directory.exists() or self.directory.is_symlink():
             raise ValueError('video directory must be new')
-        self.ffmpeg, self.limiter = shutil.which('ffmpeg'), shutil.which('prlimit')
+        self.ffmpeg, self.limiter = shutil.which('ffmpeg'), platform_compat.limiter()
         if self.ffmpeg is None or self.limiter is None:
             raise VideoError('video_requires_ffmpeg_and_prlimit')
         self.nominal_fps, self.input_codec, self.clock = nominal_fps, input_codec, clock

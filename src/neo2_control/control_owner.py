@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import secrets
 import select
+from . import platform_compat
 import shutil
 import signal
 import socket
@@ -49,19 +50,18 @@ def rendezvous_path(journal_path):
 
 
 def _unix_address(path, call):
-    """Run a bind/connect through a directory fd: sun_path holds 107 bytes."""
-    directory = os.open(path.parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:return call(f'/proc/self/fd/{directory}/{path.name}')
-    finally:os.close(directory)
+    """Run a bind/connect through a directory fd (Linux) or a short private path (macOS)."""
+    return platform_compat.unix_address(path, call)
 
 
 def _listen(path):
     """Private rendezvous where a restarted service adopts a retained owner."""
-    try:path.unlink()
-    except FileNotFoundError:pass
-    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    platform_compat.unix_unlink(path)
+    listener = socket.socket(socket.AF_UNIX, platform_compat.IPC_SOCKET_TYPE)
     previous = os.umask(0o177)
-    try:_unix_address(path, listener.bind)
+    try:
+        _unix_address(path, listener.bind)
+        platform_compat.unix_publish(path)
     except OSError:
         listener.close()
         raise
@@ -72,8 +72,7 @@ def _listen(path):
 
 
 def _peer_credentials(connection):
-    return struct.unpack('3i', connection.getsockopt(
-        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+    return platform_compat.peer_credentials(connection)
 
 
 class _AdoptedProcess:
@@ -81,15 +80,14 @@ class _AdoptedProcess:
     def __init__(self, pid):
         self.pid = pid
         self.returncode = None
-        # A pidfd follows this exact process, never a reused pid.
-        self._pidfd = os.pidfd_open(pid)
+        # A pidfd (Linux) or kqueue (macOS) follows this exact process, never a reused pid.
+        self._watch = platform_compat.PidWatch(pid)
 
     def poll(self):
-        if self.returncode is None and select.select([self._pidfd], [], [], 0)[0]:
+        if self.returncode is None and self._watch.exited():
             # Not our child: its exit status is unknowable. Cleanup proof
             # still requires the owner's own final message.
             self.returncode = 0
-            os.close(self._pidfd)
         return self.returncode
 
     def wait(self, timeout=None):
@@ -102,7 +100,7 @@ class _AdoptedProcess:
 
     def _signal(self, number):
         if self.poll() is None:
-            signal.pidfd_send_signal(self._pidfd, number)
+            self._watch.send_signal(number)
 
     def send_signal(self, number):
         self._signal(number)
@@ -140,18 +138,11 @@ def _decode(data):
 
 
 def _receive(channel):
-    data, _, flags, _ = channel.recvmsg(MAX_PACKET)
-    if flags & socket.MSG_TRUNC:
-        raise ValueError('controller IPC packet truncated')
-    if not data:
-        raise EOFError
-    return _decode(data)
+    return _decode(platform_compat.ipc_receive(channel, MAX_PACKET))
 
 
 def _send(channel, value):
-    data = _encode(value)
-    if channel.send(data) != len(data):
-        raise OSError('controller IPC short send')
+    platform_compat.ipc_send(channel, _encode(value))
 
 
 def _valid_request(request, epoch, previous_id, now):
@@ -242,6 +233,7 @@ def run_owner(fd: int, journal_path: str | Path, *, flight_config=None, backend_
             if listener and listener in ready:
                 try:
                     connection, _ = listener.accept()
+                    platform_compat.ipc_configure(connection)
                 except OSError:
                     connection = None
                 if connection is not None and _peer_credentials(connection)[1] != os.getuid():
@@ -255,7 +247,7 @@ def run_owner(fd: int, journal_path: str | Path, *, flight_config=None, backend_
                     remote.epoch = epoch
                     previous_id = previous_mutation = previous_remote_mutation = 0
                     listener.close()
-                    try:rendezvous.unlink()
+                    try:platform_compat.unix_unlink(rendezvous)
                     except FileNotFoundError:pass
                     listener = None
                     controller.resume()
@@ -369,7 +361,7 @@ def run_owner(fd: int, journal_path: str | Path, *, flight_config=None, backend_
             controller.stop('controller_ipc_failed')
         if listener:
             listener.close()
-            try:rendezvous.unlink()
+            try:platform_compat.unix_unlink(rendezvous)
             except FileNotFoundError:pass
         if journal:
             journal.close()
@@ -389,7 +381,7 @@ class ProcessControllerRuntime:
             if not isinstance(flight_config,FlightConfig):raise ValueError('flight mode requires a FlightConfig')
         elif self.mode is not ControllerMode.SIMULATE or flight_config is not None:
             raise ValueError('independent controller owner supports simulation only')
-        limiter = shutil.which('prlimit')
+        limiter = platform_compat.limiter()
         if not limiter:
             raise ValueError('controller process resource limiter is unavailable')
         self.controller = self
@@ -410,7 +402,8 @@ class ProcessControllerRuntime:
             self.thread = threading.Thread(target=self._heartbeat, name='neo2-owner-heartbeat', daemon=True)
             self.thread.start()
             return
-        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        parent, child = (platform_compat.ipc_configure(end) for end in
+                         socket.socketpair(socket.AF_UNIX, platform_compat.IPC_SOCKET_TYPE))
         self.channel = parent
         parent.settimeout(REQUEST_SECONDS)
         try:
@@ -461,7 +454,7 @@ class ProcessControllerRuntime:
     def _adopt(self):
         """Take over an owner that retained a possibly airborne link."""
         for path in self._rendezvous_candidates():
-            connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            connection = platform_compat.ipc_configure(socket.socket(socket.AF_UNIX, platform_compat.IPC_SOCKET_TYPE))
             connection.settimeout(3)
             try:
                 _unix_address(path, connection.connect)
@@ -477,7 +470,7 @@ class ProcessControllerRuntime:
             except ConnectionRefusedError:
                 # Its owner exited without removing the socket.
                 connection.close()
-                try:path.unlink()
+                try:platform_compat.unix_unlink(path)
                 except OSError:pass
                 continue
             except (OSError, EOFError, ValueError, TypeError, OwnerUnavailable):

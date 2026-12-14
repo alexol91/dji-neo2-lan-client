@@ -206,7 +206,7 @@ def test_actual_udp_qos_session_receives_video_and_fc_without_any_reliable_ack(t
                     continue
                 requests.append(raw)
                 markings.append(next(data[0] for level, kind, data in ancillary
-                                     if level == socket.IPPROTO_IP and kind == socket.IP_TOS))
+                                     if level == socket.IPPROTO_IP and kind in (socket.IP_TOS, getattr(socket, 'IP_RECVTOS', -1))))
                 if raw[6] == 0:
                     session = int.from_bytes(raw[2:4], 'little')
                     anchor = int.from_bytes(raw[8:10], 'little')

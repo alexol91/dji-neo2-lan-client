@@ -19,6 +19,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from . import platform_compat
 from .capture import CaptureRecorder
 from .udp_observation import OwnerCosts, UdpReceiptObserver
 from .duml import DumlSequence, neo2_heartbeat
@@ -853,8 +854,8 @@ def run_session(
         raise ValueError("session duration must be finite, positive and at most 86400 seconds")
     if interface and not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", interface):
         raise ValueError("invalid network interface name")
-    if interface and not hasattr(socket, "SO_BINDTODEVICE"):
-        raise RuntimeError("interface binding requires Linux SO_BINDTODEVICE")
+    if interface and not platform_compat.interface_binding_supported():
+        raise RuntimeError("interface binding requires Linux SO_BINDTODEVICE or macOS IP_BOUND_IF")
     path = Path(capture_path)
     journal_path = path.with_name(path.name + ".session.jsonl")
     video = Path(video_path) if video_path is not None else None
@@ -1041,8 +1042,7 @@ def run_session(
             if socket_cleanup_sink is not None:
                 stack.callback(lambda:socket_cleanup_sink({'cleanup_verified':sock.fileno()<0}))
             if interface and not (stop_event is not None and stop_event.is_set()):
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
-                                interface.encode() + b"\x00")
+                platform_compat.bind_to_interface(sock, interface)
 
             def send(datagram: OutboundDatagram) -> bool:
                 nonlocal transmitted, heartbeats_transmitted

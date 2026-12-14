@@ -10,6 +10,7 @@ import socket
 import time
 from typing import Any
 
+from . import platform_compat
 from .capture import CaptureEvent, CaptureRecorder
 from .duml import (
     STATIC_CAPABILITY_DEVELOPER_SETTING,
@@ -206,9 +207,7 @@ def run_probe(
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.settimeout(0.05)
         if interface:
-            if not hasattr(socket, "SO_BINDTODEVICE"):
-                raise RuntimeError("binding to a network interface is only supported on Linux")
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b"\x00")
+            platform_compat.bind_to_interface(sock, interface)
         if send_syn:
             sock.connect((host, port))
             frame = transport.open_session()

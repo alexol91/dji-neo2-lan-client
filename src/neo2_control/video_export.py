@@ -23,6 +23,7 @@ import time
 
 from .hevc import HevcAnnexBFilter
 from .video import HlsVideo, VideoError
+from . import platform_compat
 
 MAX_SOURCE_BYTES = 512 * 1024 * 1024
 MAX_INTERMEDIATE_BYTES = 512 * 1024 * 1024
@@ -128,7 +129,7 @@ def _run(command, *, directory_fd, deadline, stage, stdin=None, stdout=None):
         _deadline(deadline)
         process = subprocess.Popen(command, stdin=stdin if stdin is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE if stdout is None else stdout, stderr=subprocess.PIPE,
-            cwd=f'/proc/self/fd/{directory_fd}', pass_fds=(directory_fd,),
+            cwd=platform_compat.fd_path(directory_fd), pass_fds=(directory_fd,),
             env=_ENV, start_new_session=True, umask=0o077, bufsize=0)
         with selectors.DefaultSelector() as poll:
             for pipe in (process.stderr, process.stdout):
@@ -228,7 +229,7 @@ def export_video(source: Path, output: Path, *, input_codec='hevc', nominal_fps=
             or not 0<timeout<=600):raise ValueError('video export timeout must be in (0,600]')
     source, output = _path(source), _path(output)
     if source==output:raise ValueError('video export output must be new')
-    ffmpeg, ffprobe, limiter = (shutil.which(name) for name in ('ffmpeg','ffprobe','prlimit'))
+    ffmpeg, ffprobe, limiter = (shutil.which('ffmpeg'), shutil.which('ffprobe'), platform_compat.limiter())
     if not all((ffmpeg,ffprobe,limiter)):raise VideoExportError('video_export_requires_ffmpeg_ffprobe_prlimit')
     deadline = time.monotonic()+timeout
     source_parent = output_parent = source_fd = scratch_fd = output_fd = None

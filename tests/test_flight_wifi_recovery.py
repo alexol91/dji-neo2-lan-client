@@ -4,6 +4,8 @@ from pathlib import Path
 import time
 
 import pytest
+import sys
+linux_wifi = pytest.mark.skipif(sys.platform == 'darwin', reason='prueba la recuperación de NetworkManager; macOS usa wifi_macos (tests propios)')
 
 from neo2_control.device_lease import DeviceLease
 from neo2_control.wifi_link import WifiLinkError
@@ -11,6 +13,7 @@ import neo2_control.wifi_memory as wifi
 from test_flight_connection import Harness,wait_for
 
 
+@linux_wifi
 def test_default_wifi_uses_one_stable_store_and_recovers_before_guard_or_ble(tmp_path,monkeypatch):
     h=Harness(tmp_path)
     h.backend.connection.config=replace(h.config,incident_directory=tmp_path/'incidents')
@@ -38,6 +41,7 @@ def test_default_wifi_uses_one_stable_store_and_recovers_before_guard_or_ble(tmp
     assert path.is_file() and path.stat().st_mode&0o777==0o600
 
 
+@linux_wifi
 def test_unresolved_orphan_never_enters_ble_and_is_not_reported_clean(tmp_path,monkeypatch):
     h=Harness(tmp_path);h.backend.connection.wifi_factory=None
     async def refuse(*args,**kwargs):raise WifiLinkError('wifi_recovery_unconfirmed')

@@ -25,6 +25,7 @@ from .flight_channel import FlightChannel
 from .flight import DEFAULT_YAW_CHANNEL_LIMIT, validate_trial_extensions, validate_yaw_channel_limit
 from .session import AIRBORNE_EXTENSION_SECONDS, run_session
 from .wifi_link import _require_idle_wifi_interface,WifiLinkCancelled
+from . import platform_compat
 
 
 @dataclass(frozen=True)
@@ -46,7 +47,7 @@ class FlightConfig:
     def __post_init__(self):
         if not isinstance(self.interface,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}',self.interface):
             raise ValueError('invalid_flight_interface')
-        if not isinstance(self.ble_address,str) or not re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}',self.ble_address):
+        if not isinstance(self.ble_address,str) or not platform_compat.valid_ble_address(self.ble_address):
             raise ValueError('invalid_flight_ble_address')
         # Up to the session runner's 24 h ceiling: in practice the operator
         # closes the link; it never times out under a flight.
@@ -86,13 +87,15 @@ def _release_ble_link(address):
 class FlightConnection:
     def __init__(self,config,channel,*,session_runner=None,ble_runner=None,wifi_factory=None,
                  route_guard=None,lease_factory=DeviceLease,clock=time.monotonic,
-                 ble_release=_release_ble_link):
+                 ble_release=platform_compat.release_ble_link):
         if not isinstance(config,FlightConfig) or not isinstance(channel,FlightChannel) or channel.observer is None:
             raise ValueError('flight_connection_requires_config_and_owned_observations')
         self.config,self.channel,self.clock=config,channel,clock
         self.session_runner=session_runner or run_session
         self.ble_runner=ble_runner or run_ble_wifi_setup
         self.wifi_factory=wifi_factory
+        if route_guard is None and platform_compat.IS_DARWIN:
+            from .wifi_macos import require_wifi_ready as route_guard
         self.route_guard=route_guard or _require_idle_wifi_interface
         self.lease_factory=lease_factory
         self.ble_release=ble_release
@@ -170,7 +173,10 @@ class FlightConnection:
             with self.lock:self.cleanup['ble']=detail.get('cleanup_verified') is True
 
     async def _connect_and_run(self):
-        if self.wifi_factory is None:
+        if self.wifi_factory is None and platform_compat.IS_DARWIN:
+            from .wifi_macos import MacWifiLink
+            factory=MacWifiLink
+        elif self.wifi_factory is None:
             from .wifi_memory import MemoryWifiLink
             factory=MemoryWifiLink
         else:factory=self.wifi_factory
@@ -241,7 +247,10 @@ class FlightConnection:
             self.paths['directory'].mkdir(mode=0o700,parents=True,exist_ok=False)
             with self.lease_factory(self.config.interface,self.config.ble_address):
                 if self.wifi_factory is None:
-                    from .wifi_memory import recover_memory_wifi
+                    if platform_compat.IS_DARWIN:
+                        from .wifi_macos import recover_macos_wifi as recover_memory_wifi
+                    else:
+                        from .wifi_memory import recover_memory_wifi
                     with self.lock:self.cleanup['wifi']=None;self.phase='wifi_recovering'
                     recovery=asyncio.run(recover_memory_wifi(self.config.interface,
                         Path(self.config.incident_directory)/'wifi',stop_event=self.stop_event))
