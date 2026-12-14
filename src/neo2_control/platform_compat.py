@@ -312,6 +312,25 @@ def fd_path(fd: int) -> str:
     return raw.split(b"\0", 1)[0].decode()
 
 
+_SYSTEM_SYMLINKS = ("tmp", "var", "etc")
+
+
+def system_path(path) -> Path:
+    """macOS: /tmp, /var and /etc are symlinks to /private/... Code that walks a path with
+    O_NOFOLLOW (against symlink attacks) must start from the real location. Only these
+    root-owned system links are translated; any other symlink is still refused."""
+    path = Path(path)
+    if IS_DARWIN and path.is_absolute() and len(path.parts) > 1 and path.parts[1] in _SYSTEM_SYMLINKS:
+        root = Path("/" + path.parts[1])
+        try:
+            info = root.lstat()
+        except OSError:
+            return path
+        if stat.S_ISLNK(info.st_mode) and info.st_uid == 0 and os.readlink(root) == f"private/{path.parts[1]}":
+            return Path("/private", *path.parts[1:])
+    return path
+
+
 def release_ble_link(address: str) -> None:
     """Drop a BLE link a vanished process still holds. BlueZ keeps it; CoreBluetooth releases
     links when the owning process exits, so macOS needs nothing here."""

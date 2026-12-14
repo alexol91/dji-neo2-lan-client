@@ -71,7 +71,7 @@ class FlightIncidentStore:
     def __init__(self, directory, address):
         if not platform_compat.valid_ble_address(address):
             raise ValueError('invalid_flight_incident_address')
-        self.directory = Path(directory)
+        self.directory = platform_compat.system_path(directory)
         if '..' in self.directory.parts or '\0' in str(self.directory):
             raise ValueError('unsafe_flight_incident_directory')
         self.key = hashlib.sha256(address.upper().encode('ascii')).hexdigest()
